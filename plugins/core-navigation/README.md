@@ -1,0 +1,159 @@
+# core-navigation 功能介绍
+
+`core-navigation` 为 simple-starter 核心框架的宏声明提供编辑器内导航、补全与检查。插件不改变编译结果，只把宏在源码中留下的「字符串前缀、注册名、注入类型」与真实声明关联起来。
+
+## 功能一览
+
+| 功能 | 触发方式 | 效果 |
+|------|----------|------|
+| 项目识别 | 打开项目自动执行 / Tools 菜单 | 日志回执；通知列出命中的 Cargo.toml 与 crate |
+| 配置文件图标 | 打开项目自动应用 | 命中 simple-starter 时 `application*.toml` 在项目树、标签等位置显示专属图标 |
+| Rust → TOML | `#[configuration]` / 配置 API 字符串上 `Ctrl+B` | 跳到 `application*.toml` 的对应表或键 |
+| TOML → Rust | TOML 表头或键上 `Ctrl+B` | 跳到 `#[configuration]` 结构体或字段 |
+| TOML 配置补全 | 表头下键入字段名时 `Ctrl+Space` / 自动弹出 | 补全配置结构体字段，选中后插入 `字段 = ` |
+| 注入正向导航 | `#[inject]` 字段或 provider 参数上 `Ctrl+B` / 点击橙色插头 | 跳到提供该组件的声明 |
+| 注入反向导航 | `#[component]` / `#[provider]` / `#[configuration]` 名称上 `Ctrl+B` / 点击蓝色反向插头 | 列出注入该组件的全部站点 |
+| 注入名称补全 | `#[inject("…")]` / `#[inject(name = "…")]` 字符串内 | 列出可注入的组件名 |
+| 注入名称检查 | 守护分析自动执行 | 名称解析不到时警告，并给出改名快速修复 |
+
+## 1. 项目识别
+
+插件通过 `Cargo.toml` 文本判断项目是否使用 simple-starter：
+
+- 普通依赖：`simple-starter-xxx = "..."`
+- 改名依赖：`alias = { package = "simple-starter-xxx", ... }`
+
+命中后：
+
+- 项目打开且索引就绪时输出日志 `simple-starter detected: crates=…, manifests=…`，并预热配置结构体索引；
+- 探测结果会缓存，命中后 `application.toml` / `application-{profile}.toml` 在项目树、编辑器标签、Search Everywhere 等文件展示处显示专属图标；手动重新探测结果变化后同样刷新；
+- 预热前会调用 `cargo metadata --offline --locked` 定位 simple-starter 依赖源码根，让 crates.io / git 依赖也参与索引；解析失败时退回本地 `path` 依赖；
+- **Tools → Simple Starter → Show Detection Status** 可随时重新探测，弹出通知列出每个命中的 manifest 及其依赖名。
+
+未命中时只写 DEBUG 日志，不打扰普通 Rust 项目。
+
+## 2. 配置双向导航
+
+### 2.1 Rust 字符串 → TOML
+
+光标停在下列字符串内按 `Ctrl+B`（或 `Ctrl+Click`），可跳到 `application.toml` / `application-<profile>.toml` 中对应位置：
+
+| 上下文 | 示例 | 优先目标 |
+|--------|------|----------|
+| `#[configuration]` 前缀 | `#[configuration("user_database")]` | 表 `[user_database]` |
+| 结构体反序列化 | `ctx.get_config_to_struct::<WebConfig>("web")` | 表 |
+| 按路径取值 | `ctx.get_config_value_by_path("logger.level")` | 键 `logger.level` |
+| 条件表达式 | `ComponentCondition::on_property("cron.jobs.x.enabled")` | 键 |
+
+行为细节：
+
+- 路径必须是合法点分标识符；
+- 同时命中表与键时按调用语义优先，另一类作为兜底（例如 `#[configuration("logger")]` 实际指向表）；
+- 多个 profile 文件都命中时全部列出，`application.toml` 排在最前；
+- 候选不止一个时弹出选择框，命中的表在名称上带方括号以区别于键。
+
+### 2.2 TOML → Rust
+
+在 `application*.toml` 的表头或键上按 `Ctrl+B`：
+
+- `[user_database]` → `UserDbConfig`（结构体声明）；
+- `[user_database]` 下的 `pool_size` → `UserDbConfig.pool_size`（字段）；
+- 嵌套结构按字段类型递归下钻：`Option<T>` / `Vec<T>` 自动展开，`HashMap` 的动态键会被跳过，继续用值类型解析。例如 `[cron.jobs.<任务名>]` 的 `every` 能落到 `JobConfig.every`，任务名本身落到 `CronConfig.jobs`。
+
+框架内建配置（`app`、`logger`、`web`、`runtime`、`cron`）的结构体不带 `#[configuration]`，前缀只出现在 `get_config_to_struct` 调用处。插件会扫描这些调用点，把「结构体 → 前缀」绑定补进索引，因此同样可以反跳。
+
+该能力依赖框架源码处于扫描范围：本地 `path` 依赖，或 `cargo metadata --offline --locked` 解析出的 crates.io / git 依赖包。解析出的包根会加入索引；若没有 Cargo.lock、cargo 不可用或依赖源码未下载，则退化为只扫描本地 path 依赖，内建配置的反跳与补全可能缺失。
+
+## 3. TOML 配置补全
+
+在配置表的字段位置键入时，插件按表路径找到对应的 Rust 结构体，补全字段名：
+
+```toml
+[user_database]
+poo…        # 补全 pool_size，类型提示 u32，选中后插入 "pool_size = "
+```
+
+规则：
+
+- 只在「空行或仅含字段名」的位置补全；出现 `=`、引号、方括号、注释后不再触发；
+- 已存在的键不重复出现；
+- 同一前缀命中多个结构体时合并字段并按名去重；
+- 不处理 serde 重命名、动态 map 键与值补全。
+
+## 4. 组件注入导航
+
+### 4.1 正向：注入点 → 提供者
+
+`#[inject]` 字段（以及 `#[provider]` 函数的参数，框架同样按注入处理）行首显示**橙色插头**：
+
+- 悬停显示 `Injected from <组件名>`；
+- 单击 / `Ctrl+B` 跳到提供该组件的 `#[provider]` / `#[component]` 声明；
+- 解析出多个候选时弹出列表，条件无法静态判定的候选标注 `(conditional)`。
+
+### 4.2 反向：注册声明 → 注入点
+
+`#[component]` / `#[provider]` / `#[configuration]` 的名称行首显示**蓝色反向插头**：
+
+- 悬停显示 `Injected into <宿主>.<字段>`（条件未知时为 `May be injected into …`）；
+- 单击 / `Ctrl+B` 列出所有注入该组件的站点，选择后跳到字段或参数名；
+- 没有任何站点注入时不显示图标。
+
+### 4.3 按容器规则解析
+
+插件按 simple-starter 容器 `get_component*` 的顺序解析，而不是按最近声明：
+
+| 注入写法 | 解析结果 |
+|----------|----------|
+| `Vec<Arc<dyn Trait>>` | 全部实现该 trait 的组件 |
+| `Arc<dyn Trait>` | 实现该 trait 的组件；带 `name` 时按名过滤 |
+| `Arc<T>`（无 name） | primary → 与类型同名的注册 → 同类型唯一/全部 |
+| `Arc<T>`（有 name） | 同类型中按名匹配 |
+
+注册条件参与过滤：
+
+- `on_missing_type::<T>()`：存在其他实例（不同名）提供 `T` 时，该注册退位，不参与解析；
+- `on_missing_trait::<dyn Trait>()`：存在其他实例实现该 trait 时退位；
+- 其余条件无法静态判定，保留为候选。若同类型注册中存在这类「条件未知」项，正向导航会列出全部候选而不是猜测唯一目标，避免给出错误跳转。
+
+例如示例工程中，`DbService.conn_pool: Arc<ConnPool>` 会解析到用户提供的 `userPool`，而不是已退位的默认 `default_conn_pool`。
+
+## 5. 注入名称补全与检查
+
+在 `#[inject("…")]` 或 `#[inject(name = "…")]` 的字符串内补全组件名：
+
+- `Arc<dyn Trait>` 只列实现该 trait 的组件；
+- `Arc<T>` 只列同类型组件；
+- `Vec<Arc<dyn Trait>>` 不支持按名收窄，不提供候选。
+
+字符串中的名字无法按上述规则解析时，守护分析给出警告「未找到名为 "xxx" 的注入组件」，并提供快速修复：改为某个实际可用的组件名。
+
+## 6. 交互与图标汇总
+
+| 位置 | 图标 | 点击行为 |
+|------|------|----------|
+| `#[inject]` 字段 / provider 参数 | 橙色正向插头 | 跳到提供者（多候选弹窗） |
+| 注册声明名 | 蓝色反向插头 | 跳到注入站点（多站点弹窗） |
+| 配置字符串 / TOML 键 | 无专用图标 | `Ctrl+B` 双向跳转 |
+
+所有跳转候选使用统一的目标类型（伪 PSI），展示名称与文件位置；配置跳转的名称携带路径信息，注入跳转的站点点位精确到字段或参数名。
+
+## 7. 安装与使用
+
+```bash
+./gradlew :plugins:core-navigation:buildPlugin
+```
+
+产物：`plugins/core-navigation/build/distributions/simple-starter-core-navigation-0.1.0.zip`。
+
+RustRover → `Settings` → `Plugins` → `Install Plugin from Disk...` → 选择 zip → 重启。
+
+适用于 RustRover 2026.3（平台 263）。插件只依赖平台模块，不修改 Rust 插件的解析行为。
+
+## 8. 已知限制
+
+- **基于文本解析**：RustRover 未公开 Rust PSI，插件解析源码文本。宏展开后才出现的声明（例如在宏体内部生成的结构体）不可见。
+- **扫描范围**：项目内容根 + `cargo metadata --offline --locked` 解析出的 simple-starter 依赖源码（本地 `path`、crates.io、git）；解析失败时退回 Cargo.toml 中 `path = "…"` 的本地路径依赖。没有 Cargo.lock、cargo 不在 PATH、离线解析失败或依赖源码未下载时，框架内部声明（配置结构体、组件、trait 实现）不参与索引，跨 crate 导航、内建配置补全与注入名检查会缺失目标；依赖下载完成后，后续查询会在 60 秒冷却后自动重试。
+- **条件近似**：只静态识别 `on_missing_type` / `on_missing_trait`，其他条件按「未知」处理并以候选列表呈现。
+- **TOML 语义**：补全不识别 `#[serde(rename)]`，不补全动态 map 键与配置值。
+- **图标刷新**：项目打开后探测完成才显示专属图标；会话中新增 simple-starter 依赖时，需执行一次 Show Detection Status 或重开项目。
+- **dumb mode**：索引构建期间导航、补全、检查全部暂停，索引完成后自动恢复。

@@ -1,0 +1,7 @@
+[versions]
+kotlin = "2.3.21"
+intellijPlatform = "2.20.1"
+
+[plugins]
+kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
+intellij-platform = { id = "org.jetbrains.intellij.platform", version.ref = "intellijPlatform" }

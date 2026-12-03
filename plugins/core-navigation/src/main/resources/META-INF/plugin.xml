@@ -1,0 +1,59 @@
+<idea-plugin>
+    <id>com.simplestarter.rustrover.core</id>
+    <name>Simple Starter Core Navigation</name>
+    <vendor>simple-starter</vendor>
+
+    <description><![CDATA[
+        Navigation support for the simple-starter Rust framework.
+    ]]></description>
+
+    <depends>com.intellij.modules.platform</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <!-- SimpleStarterFacetDetector 是轻量服务，由 @Service(Service.Level.PROJECT) 注解注册，无需在此声明 -->
+        <!-- 项目打开、索引就绪后执行一次，用于输出探测回执 -->
+        <postStartupActivity implementation="com.simplestarter.rustrover.core.startup.SimpleStarterStartupActivity"/>
+        <!-- 气泡通知组，Action 通过 id "SimpleStarterCore" 发送消息 -->
+        <notificationGroup id="SimpleStarterCore" displayType="BALLOON"/>
+        <!-- 命中 simple-starter 的项目中，为 application*.toml 显示专属图标 -->
+        <fileIconProvider implementation="com.simplestarter.rustrover.core.config.icon.SimpleStarterTomlIconProvider"/>
+        <!-- application*.toml 的点分路径 -> 文件内偏移索引 -->
+        <fileBasedIndex implementation="com.simplestarter.rustrover.core.config.index.ApplicationTomlIndex"/>
+        <!-- 光标停在 #[configuration("x")] / 配置 API 路径字符串上时跳转到 TOML -->
+        <gotoDeclarationHandler implementation="com.simplestarter.rustrover.core.config.navigation.ConfigGotoDeclarationHandler"/>
+        <!-- 光标停在 application*.toml 的键/表头上时反跳到 #[configuration] 结构体或字段 -->
+        <gotoDeclarationHandler implementation="com.simplestarter.rustrover.core.config.navigation.ConfigReverseGotoHandler"/>
+        <!-- application*.toml 中按表头补全配置结构体字段名 -->
+        <completion.contributor language="any"
+                                implementationClass="com.simplestarter.rustrover.core.config.completion.ConfigKeyCompletionContributor"/>
+        <!-- #[inject] 字段 / provider 参数行首的注入图标，点击跳转到提供组件 -->
+        <codeInsight.lineMarkerProvider language="Rust"
+                                        implementationClass="com.simplestarter.rustrover.core.inject.navigation.InjectLineMarkerProvider"/>
+        <!-- 光标停在 #[inject] 属性或注入字段/参数名上时跳转到提供组件 -->
+        <gotoDeclarationHandler implementation="com.simplestarter.rustrover.core.inject.navigation.InjectGotoDeclarationHandler"/>
+        <!-- 光标停在 #[component]/#[provider]/#[configuration] 声明名上时列出注入该组件的站点 -->
+        <gotoDeclarationHandler implementation="com.simplestarter.rustrover.core.inject.navigation.InjectReverseGotoDeclarationHandler"/>
+        <!-- #[inject("…")] / #[inject(name = "…")] 字符串内补全可注入的组件名 -->
+        <completion.contributor language="Rust"
+                                implementationClass="com.simplestarter.rustrover.core.inject.completion.InjectNameCompletionContributor"/>
+        <!-- #[inject(name = "…")] 中按名解析不到的组件名给出警告并可快速修复 -->
+        <localInspection language="Rust"
+                         shortName="SimpleStarterInjectName"
+                         displayName="Injected component name"
+                         groupName="Simple Starter"
+                         enabledByDefault="true"
+                         level="WARNING"
+                         implementationClass="com.simplestarter.rustrover.core.inject.inspection.InjectNameInspection"/>
+    </extensions>
+
+    <actions>
+        <!-- Tools 菜单下的分组；Action 点击后在后台探测并弹出通知 -->
+        <group id="SimpleStarter.ToolsGroup" text="Simple Starter" popup="true">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+            <action id="SimpleStarter.ShowDetectionStatus"
+                    class="com.simplestarter.rustrover.core.action.ShowDetectionStatusAction"
+                    text="Show Detection Status"
+                    description="Report whether the current project depends on simple-starter"/>
+        </group>
+    </actions>
+</idea-plugin>
