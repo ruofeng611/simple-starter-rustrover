@@ -11,6 +11,7 @@ import com.simplestarter.rustrover.core.config.cargo.CargoDependencySources
 import com.simplestarter.rustrover.core.config.icon.SimpleStarterTomlIconProvider
 import com.simplestarter.rustrover.core.config.index.ConfigStructIndexService
 import com.simplestarter.rustrover.core.facet.SimpleStarterFacetDetector
+import com.simplestarter.rustrover.core.inject.index.InjectionIndexService
 
 /**
  * 项目打开后的探测回执。
@@ -40,17 +41,29 @@ class SimpleStarterStartupActivity : ProjectActivity {
     }
 
     /**
-     * 后台预建配置结构体索引，避免首次反跳在 EDT 上全量扫描源码。
+     * 后台预建配置结构体与注入索引，避免首次反跳在 EDT 上全量扫描源码。
      *
-     * 先解析依赖源码根（cargo metadata），让 crates.io / git 依赖也参与首次扫描。
+     * 先解析依赖源码根（cargo metadata / Cargo.lock 回退），让 crates.io / git 依赖
+     * 也参与首次扫描；两条回执都输出实际扫描的依赖根与文件数，便于确认扫描范围。
      */
     private fun warmUpConfigIndex(project: Project) {
         ApplicationManager.getApplication().executeOnPooledThread {
             project.service<CargoDependencySources>().warmUp()
-            val snapshot = ReadAction.nonBlocking<ConfigStructIndexService.Snapshot> {
+            val configs = ReadAction.nonBlocking<ConfigStructIndexService.Snapshot> {
                 project.service<ConfigStructIndexService>().snapshot()
             }.executeSynchronously()
-            LOG.info("config struct index ready: configs=${snapshot.configs.map { "${it.name}@${it.configurationPrefix}" }}")
+            LOG.info(
+                "config struct index ready: configs=${configs.configs.map { "${it.name}@${it.configurationPrefix}" }}, " +
+                    "files=${configs.scannedFiles}, roots=${configs.scannedRoots}"
+            )
+            val injection = ReadAction.nonBlocking<InjectionIndexService.Snapshot> {
+                project.service<InjectionIndexService>().snapshot()
+            }.executeSynchronously()
+            LOG.info(
+                "injection index ready: registrations=${injection.registrations.size}, " +
+                    "traitTypes=${injection.traitImpls.size}, sites=${injection.sites}, " +
+                    "files=${injection.scannedFiles}, roots=${injection.scannedRoots}"
+            )
         }
     }
 

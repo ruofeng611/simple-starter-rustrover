@@ -1,5 +1,6 @@
 package com.simplestarter.rustrover.core.config.cargo
 
+import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer
 import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.execution.process.CapturingProcessHandler
 import com.intellij.openapi.application.ApplicationManager
@@ -36,7 +37,16 @@ class CargoDependencySources(private val project: Project) {
 
     private data class Cached(val key: RefreshKey, val rootPaths: List<String>)
 
-    private data class RefreshResult(val roots: List<String>, val failed: Boolean)
+    private data class RefreshResult(
+        val roots: List<String>,
+        val failed: Boolean,
+        val detail: String? = null,
+    )
+
+    private sealed interface MetadataRun {
+        data class Success(val json: String) : MetadataRun
+        data class Failure(val detail: String) : MetadataRun
+    }
 
     @Volatile
     private var cached: Cached? = null
@@ -78,7 +88,24 @@ class CargoDependencySources(private val project: Project) {
                 true
             }
         }
-        if (shouldRefresh) refresh(plan)
+        if (shouldRefresh) refresh(plan, notifyChange = false)
+    }
+
+    /**
+     * 手动触发依赖源码根刷新，可在任意后台线程调用。
+     *
+     * Cargo.toml / Cargo.lock 变化或上次解析失败时会重新解析；
+     * 结果变化后自动刷新已打开文件的守护分析。
+     */
+    fun refreshAsync() {
+        val plan = ReadAction.nonBlocking<RefreshPlan?> {
+            buildPlan(collectManifests())
+        }.executeSynchronously()
+        if (plan == null || plan.inputs.isEmpty()) {
+            clearIfStale(plan?.key)
+            return
+        }
+        schedule(plan, force = lastFailed)
     }
 
     /**
@@ -121,53 +148,124 @@ class CargoDependencySources(private val project: Project) {
         }
         if (scheduled) {
             ApplicationManager.getApplication().executeOnPooledThread {
-                refresh(plan)
+                refresh(plan, notifyChange = true)
             }
         }
     }
 
-    private fun refresh(plan: RefreshPlan) {
+    private fun refresh(plan: RefreshPlan, notifyChange: Boolean) {
         val result = try {
             collectRootPaths(plan)
         } catch (e: Exception) {
             LOG.debug("cargo metadata refresh failed", e)
-            RefreshResult(emptyList(), failed = true)
+            RefreshResult(
+                emptyList(),
+                failed = true,
+                detail = "refresh failed: ${e.javaClass.simpleName}",
+            )
         }
-        synchronized(refreshLock) {
+        val (changed, wasFailed) = synchronized(refreshLock) {
             val previous = cached
+            val failedBefore = lastFailed
+            val rootsChanged = previous == null || previous.rootPaths != result.roots
             cached = Cached(plan.key, result.roots)
-            if (previous == null || previous.rootPaths != result.roots) version++
+            if (rootsChanged) version++
             lastFailed = result.failed
             lastFailureAt = if (result.failed) System.currentTimeMillis() else 0L
             refreshing = false
+            rootsChanged to failedBefore
         }
         if (result.failed) {
-            LOG.debug("cargo metadata source roots unavailable; will retry later")
+            if (!wasFailed) {
+                LOG.info(
+                    "cargo metadata source roots incomplete or unavailable: " +
+                        "${result.detail ?: "unknown reason"}; will retry later"
+                )
+            } else {
+                LOG.debug("cargo metadata source roots still incomplete: ${result.detail}")
+            }
         } else {
-            LOG.info("cargo metadata source roots: ${result.roots.size}")
+            val fallback = result.detail?.let { " ($it)" } ?: ""
+            LOG.info("cargo metadata source roots: ${result.roots.size}$fallback")
+        }
+        if (notifyChange && changed) notifySourcesChanged()
+    }
+
+    private fun notifySourcesChanged() {
+        ApplicationManager.getApplication().invokeLater {
+            if (project.isDisposed) return@invokeLater
+            DaemonCodeAnalyzer.getInstance(project)
+                .restart("simple-starter dependency sources updated")
         }
     }
 
     private fun collectRootPaths(plan: RefreshPlan): RefreshResult {
-        val cargo = findCargo() ?: run {
-            LOG.debug("cargo executable not found; fall back to path dependencies")
-            return RefreshResult(emptyList(), failed = true)
-        }
         val roots = LinkedHashSet<String>()
-        var failed = false
+        val failures = ArrayList<String>()
+        var fallbackDetail: String? = null
+        val cargo = findCargo()
+
         for (input in plan.inputs) {
-            val json = runMetadata(cargo, input)
-            if (json == null) {
-                failed = true
-                continue
+            val run = if (cargo == null) {
+                MetadataRun.Failure("cargo executable not found")
+            } else {
+                runMetadata(cargo, input)
             }
-            roots += CargoMetadata.dependencySourceDirectories(json)
+            when (run) {
+                is MetadataRun.Success -> {
+                    val metadataRoots = CargoMetadata.dependencySourceDirectories(run.json)
+                    val usable = metadataRoots.filter(::isUsableRoot)
+                    roots += usable
+                    // metadata 指向的 registry 目录可能在网络中断后只解压了一半，
+                    // 缺完成标记时再从其他镜像的完整副本补齐。
+                    if (usable.size < metadataRoots.size) {
+                        val fromLock = lockSourceDirectories(input)
+                        if (fromLock.isNotEmpty()) {
+                            roots += fromLock
+                            fallbackDetail = "incomplete registry extraction; resolved from Cargo.lock"
+                        } else {
+                            failures += "${input.manifestPath}: incomplete registry extraction"
+                        }
+                    }
+                }
+                is MetadataRun.Failure -> {
+                    // 镜像索引不同步或锁文件刚更新时 metadata 可能失败，
+                    // 锁文件里已记录的包仍可从本地 registry 源码目录直接定位。
+                    val fromLock = lockSourceDirectories(input)
+                    if (fromLock.isEmpty()) {
+                        failures += "${input.manifestPath}: ${run.detail}"
+                    } else {
+                        roots += fromLock
+                        fallbackDetail = "metadata unavailable; resolved from Cargo.lock"
+                    }
+                }
+            }
         }
-        val valid = roots.filter { File(it).isDirectory }
-        return RefreshResult(valid, failed)
+        val valid = roots.filter(::isUsableRoot)
+        val detail = if (failures.isNotEmpty()) failures.joinToString("; ") else fallbackDetail
+        return RefreshResult(valid, failed = failures.isNotEmpty(), detail = detail)
     }
 
-    private fun runMetadata(cargo: String, input: ManifestInput): String? {
+    /**
+     * registry 源码目录必须带 `.cargo-ok` 才算完整；其它依赖根（path、git）只看目录是否存在。
+     */
+    private fun isUsableRoot(path: String): Boolean {
+        val directory = File(path)
+        if (!directory.isDirectory) return false
+        if (!normalize(directory.path).contains("/registry/src/")) return true
+        return File(directory, ".cargo-ok").isFile
+    }
+
+    private fun lockSourceDirectories(input: ManifestInput): List<String> {
+        val lock = File(File(input.manifestPath).parentFile, CARGO_LOCK)
+        val text = runCatching { lock.readText() }.getOrNull() ?: return emptyList()
+        val packages = CargoLock.packages(text)
+        if (packages.isEmpty()) return emptyList()
+        return CargoLock.sourceDirectories(packages, CargoLock.cargoHome())
+            .filter { File(it).isDirectory }
+    }
+
+    private fun runMetadata(cargo: String, input: ManifestInput): MetadataRun {
         val commandLine = GeneralCommandLine(
             listOf(cargo) + CargoMetadata.arguments(input.manifestPath, input.locked),
         ).withCharset(Charsets.UTF_8)
@@ -176,17 +274,17 @@ class CargoDependencySources(private val project: Project) {
         val output = try {
             CapturingProcessHandler(commandLine).runProcess(TIMEOUT_MS)
         } catch (e: Exception) {
-            LOG.debug("cargo metadata failed to start", e)
-            return null
+            return MetadataRun.Failure("failed to start: ${e.javaClass.simpleName}")
         }
         if (output.isTimeout || output.exitCode != 0) {
-            LOG.debug(
-                "cargo metadata failed: manifest=${input.manifestPath}, " +
-                    "exit=${output.exitCode}, timeout=${output.isTimeout}",
-            )
-            return null
+            val reason = if (output.isTimeout) "timeout" else "exit=${output.exitCode}"
+            val message = (output.stderr.ifBlank { output.stdout }).lineSequence()
+                .map { it.replace(ANSI_ESCAPE, "").trim() }
+                .firstOrNull { it.isNotEmpty() }
+                ?.take(200)
+            return MetadataRun.Failure(if (message == null) reason else "$reason: $message")
         }
-        return output.stdout
+        return MetadataRun.Success(output.stdout)
     }
 
     private fun buildPlan(manifests: List<VirtualFile>): RefreshPlan? {
@@ -211,14 +309,8 @@ class CargoDependencySources(private val project: Project) {
         return RefreshPlan(RefreshKey(stamps.sorted()), inputs)
     }
 
-    private fun hasAncestorManifest(manifest: VirtualFile, allPaths: Set<String>): Boolean {
-        var directory = manifest.parent
-        while (directory != null) {
-            if ("${normalize(directory.path)}/$CARGO_TOML" in allPaths) return true
-            directory = directory.parent
-        }
-        return false
-    }
+    private fun hasAncestorManifest(manifest: VirtualFile, allPaths: Set<String>): Boolean =
+        hasAncestorManifest(normalize(manifest.path), allPaths)
 
     private fun collectManifests(): List<VirtualFile> {
         val manifests = ArrayList<VirtualFile>()
@@ -281,13 +373,24 @@ class CargoDependencySources(private val project: Project) {
         return null
     }
 
-    private fun normalize(path: String): String = FileUtil.toSystemIndependentName(path)
-
     companion object {
         private val LOG = logger<CargoDependencySources>()
+
+        /** 从祖父目录开始向上找，避免把 manifest 自己算成祖先而漏掉全部 workspace 根。 */
+        internal fun hasAncestorManifest(manifestPath: String, allPaths: Set<String>): Boolean {
+            var directory = File(manifestPath).parentFile?.parentFile
+            while (directory != null) {
+                if ("${normalize(directory.path)}/$CARGO_TOML" in allPaths) return true
+                directory = directory.parentFile
+            }
+            return false
+        }
+
+        private fun normalize(path: String): String = FileUtil.toSystemIndependentName(path)
         private const val CARGO_TOML = "Cargo.toml"
         private const val CARGO_LOCK = "Cargo.lock"
         private const val TIMEOUT_MS = 20_000
         private const val RETRY_DELAY_MS = 60_000L
+        private val ANSI_ESCAPE = Regex("\u001B\\[[;\\d]*m")
     }
 }

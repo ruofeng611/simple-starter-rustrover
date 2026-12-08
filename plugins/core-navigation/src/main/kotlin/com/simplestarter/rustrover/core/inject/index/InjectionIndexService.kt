@@ -40,7 +40,13 @@ class InjectionIndexService(private val project: Project) {
         val traitImpls: Map<String, Set<String>>,
         private val files: IdentityHashMap<ComponentRegistration, VirtualFile>,
         private val siteOccurrences: List<SiteOccurrence>,
+        /** 实际参与扫描的外部依赖根（cargo 依赖源码），用于启动日志核对扫描范围。 */
+        val scannedRoots: List<String>,
+        /** 本次扫描读取的源码文件数（含项目内容与依赖根）。 */
+        val scannedFiles: Int,
     ) {
+        val sites: Int get() = siteOccurrences.size
+
         fun fileOf(registration: ComponentRegistration): VirtualFile? = files[registration]
 
         /** 声明处文件、偏移与类型名定位注册项，返回注入该注册项的全部站点。 */
@@ -193,14 +199,26 @@ class InjectionIndexService(private val project: Project) {
             if (!projectFileIndex.isInContent(root)) externalRoots.addLast(root)
         }
 
+        val scannedExternalRoots = ArrayList<String>()
         while (externalRoots.isNotEmpty()) {
             val root = externalRoots.removeFirst()
             if (!root.isValid || !root.isDirectory) continue
             if (!scannedRoots.add(root.path)) continue
+            scannedExternalRoots += root.path
             walk(root)
         }
 
-        return ScanResult(Snapshot(registrations, traitImpls, files, siteOccurrences), dependencySnapshot.version)
+        return ScanResult(
+            Snapshot(
+                registrations,
+                traitImpls,
+                files,
+                siteOccurrences,
+                scannedExternalRoots,
+                seenFiles.size,
+            ),
+            dependencySnapshot.version,
+        )
     }
 
     private fun resolveDirectory(manifestDir: VirtualFile?, relative: String): VirtualFile? {

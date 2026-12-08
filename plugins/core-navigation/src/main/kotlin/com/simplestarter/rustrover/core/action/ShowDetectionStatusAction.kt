@@ -10,6 +10,7 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.text.StringUtil
+import com.simplestarter.rustrover.core.config.cargo.CargoDependencySources
 import com.simplestarter.rustrover.core.config.icon.SimpleStarterTomlIconProvider
 import com.simplestarter.rustrover.core.facet.SimpleStarterDetection
 import com.simplestarter.rustrover.core.facet.SimpleStarterFacetDetector
@@ -42,6 +43,10 @@ class ShowDetectionStatusAction : AnAction() {
             // 通知属于 UI 操作，必须回到 EDT 执行
             ApplicationManager.getApplication().invokeLater {
                 notify(project, detection)
+            }
+            if (detection.detected) {
+                // Cargo.toml / Cargo.lock 可能在会话中变化，顺手刷新依赖源码根
+                project.service<CargoDependencySources>().refreshAsync()
             }
             if (previous?.detected != detection.detected) {
                 SimpleStarterTomlIconProvider.refresh(project)

@@ -35,6 +35,10 @@ class ConfigStructIndexService(private val project: Project) {
         val configs: List<RustStruct>,
         val structsByName: Map<String, RustStruct>,
         private val files: IdentityHashMap<RustStruct, VirtualFile>,
+        /** 实际参与扫描的外部依赖根（cargo 依赖源码），用于启动日志核对扫描范围。 */
+        val scannedRoots: List<String>,
+        /** 本次扫描读取的源码文件数（含项目内容与依赖根）。 */
+        val scannedFiles: Int,
     ) {
         /** 结构体声明所在文件；嵌套解析得到的是同一批结构体实例，可按身份查找。 */
         fun fileOf(struct: RustStruct): VirtualFile? = files[struct]
@@ -158,15 +162,20 @@ class ConfigStructIndexService(private val project: Project) {
             if (!projectFileIndex.isInContent(root)) externalRoots.addLast(root)
         }
 
+        val scannedExternalRoots = ArrayList<String>()
         while (externalRoots.isNotEmpty()) {
             val root = externalRoots.removeFirst()
             if (!root.isValid || !root.isDirectory) continue
             if (!scannedRoots.add(root.path)) continue
+            scannedExternalRoots += root.path
             walk(root)
         }
 
         applyBindings(bindings, configs, structsByName, files)
-        return ScanResult(Snapshot(configs, structsByName, files), dependencySnapshot.version)
+        return ScanResult(
+            Snapshot(configs, structsByName, files, scannedExternalRoots, seenFiles.size),
+            dependencySnapshot.version,
+        )
     }
 
     /**

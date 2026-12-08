@@ -25,10 +25,10 @@
 
 命中后：
 
-- 项目打开且索引就绪时输出日志 `simple-starter detected: crates=…, manifests=…`，并预热配置结构体索引；
+- 项目打开且索引就绪时输出日志 `simple-starter detected: crates=…, manifests=…`，随后预热依赖源码根、配置结构体索引与注入索引，并分别输出 `config struct index ready: …`、`injection index ready: …` 两条回执（包含扫描文件数、依赖源码根与注册/注入站点统计）；
 - 探测结果会缓存，命中后 `application.toml` / `application-{profile}.toml` 在项目树、编辑器标签、Search Everywhere 等文件展示处显示专属图标；手动重新探测结果变化后同样刷新；
-- 预热前会调用 `cargo metadata --offline --locked` 定位 simple-starter 依赖源码根，让 crates.io / git 依赖也参与索引；解析失败时退回本地 `path` 依赖；
-- **Tools → Simple Starter → Show Detection Status** 可随时重新探测，弹出通知列出每个命中的 manifest 及其依赖名。
+- 预热前会调用 `cargo metadata --offline --locked` 定位 simple-starter 依赖源码根，让 crates.io / git 依赖也参与索引；解析失败时按 Cargo.lock 中的包名与版本在 `CARGO_HOME/registry/src` 下找已下载源码，仍未找到才退回本地 `path` 依赖；
+- **Tools → Simple Starter → Show Detection Status** 可随时重新探测，弹出通知列出每个命中的 manifest 及其依赖名，并刷新依赖源码根（Cargo.toml / Cargo.lock 在会话中变化后可用它补救）。
 
 未命中时只写 DEBUG 日志，不打扰普通 Rust 项目。
 
@@ -62,7 +62,7 @@
 
 框架内建配置（`app`、`logger`、`web`、`runtime`、`cron`）的结构体不带 `#[configuration]`，前缀只出现在 `get_config_to_struct` 调用处。插件会扫描这些调用点，把「结构体 → 前缀」绑定补进索引，因此同样可以反跳。
 
-该能力依赖框架源码处于扫描范围：本地 `path` 依赖，或 `cargo metadata --offline --locked` 解析出的 crates.io / git 依赖包。解析出的包根会加入索引；若没有 Cargo.lock、cargo 不可用或依赖源码未下载，则退化为只扫描本地 path 依赖，内建配置的反跳与补全可能缺失。
+该能力依赖框架源码处于扫描范围：本地 `path` 依赖，或 `cargo metadata --offline --locked` 解析出的 crates.io / git 依赖包。解析失败时，插件会读取 Cargo.lock 里的 simple-starter 包名与版本，在 `CARGO_HOME/registry/src/*/<包名>-<版本>` 中定位已下载源码（只接受带 `.cargo-ok` 完成标记的目录，网络中断留下的半解压目录会被跳过）；两者都不可用时退化为只扫描本地 path 依赖，内建配置的反跳与补全可能缺失。
 
 ## 3. TOML 配置补全
 
@@ -143,16 +143,37 @@ poo…        # 补全 pool_size，类型提示 u32，选中后插入 "pool_size
 ./gradlew :plugins:core-navigation:buildPlugin
 ```
 
-产物：`plugins/core-navigation/build/distributions/simple-starter-core-navigation-0.1.0.zip`。
+产物：`plugins/core-navigation/build/distributions/simple-starter-core-navigation-0.1.1.zip`。
 
 RustRover → `Settings` → `Plugins` → `Install Plugin from Disk...` → 选择 zip → 重启。
+
+### 7.1 沙箱运行与启动日志
+
+```bash
+./gradlew :plugins:core-navigation:runIde \
+  -PrustRoverHome=D:/RustRover/RustRover \
+  --args="D:/GitHubProject/test-practice"
+```
+
+`LOG.info` 回执只写入 IDE 日志，Gradle 控制台只会显示 WARN/ERROR。启动时 Gradle 会打印日志位置：
+
+```text
+[org.jetbrains.intellij.platform] IDE logs: .../.intellijPlatform/sandbox/core-navigation/<build>/log_runIde/idea.log
+```
+
+```bash
+tail -f .intellijPlatform/sandbox/core-navigation/*/log_runIde/idea.log \
+  | grep -E "simple-starter detected|config struct index ready|injection index ready|cargo metadata source roots"
+```
+
+已安装到日常 IDE 时日志位于 `%LOCALAPPDATA%\JetBrains\RustRover2026.3\log\idea.log`，也可用 `Help → Show Log in Explorer` 打开。
 
 适用于 RustRover 2026.3（平台 263）。插件只依赖平台模块，不修改 Rust 插件的解析行为。
 
 ## 8. 已知限制
 
 - **基于文本解析**：RustRover 未公开 Rust PSI，插件解析源码文本。宏展开后才出现的声明（例如在宏体内部生成的结构体）不可见。
-- **扫描范围**：项目内容根 + `cargo metadata --offline --locked` 解析出的 simple-starter 依赖源码（本地 `path`、crates.io、git）；解析失败时退回 Cargo.toml 中 `path = "…"` 的本地路径依赖。没有 Cargo.lock、cargo 不在 PATH、离线解析失败或依赖源码未下载时，框架内部声明（配置结构体、组件、trait 实现）不参与索引，跨 crate 导航、内建配置补全与注入名检查会缺失目标；依赖下载完成后，后续查询会在 60 秒冷却后自动重试。
+- **扫描范围**：项目内容根 + `cargo metadata --offline --locked` 解析出的 simple-starter 依赖源码（本地 `path`、crates.io、git）。`cargo metadata` 失败时，按 Cargo.lock 中的包名与版本在 `CARGO_HOME/registry/src` 下定位已下载源码；两者都失败时退回 Cargo.toml 中 `path = "…"` 的本地路径依赖。没有 Cargo.lock、cargo 不在 PATH、离线解析失败或依赖源码未下载时，框架内部声明（配置结构体、组件、trait 实现）不参与索引，跨 crate 导航、内建配置补全与注入名检查会缺失目标；失败原因会输出 INFO 日志，依赖下载完成后，后续查询会在 60 秒冷却后自动重试，源码根变化后自动刷新守护分析结果。
 - **条件近似**：只静态识别 `on_missing_type` / `on_missing_trait`，其他条件按「未知」处理并以候选列表呈现。
 - **TOML 语义**：补全不识别 `#[serde(rename)]`，不补全动态 map 键与配置值。
 - **图标刷新**：项目打开后探测完成才显示专属图标；会话中新增 simple-starter 依赖时，需执行一次 Show Detection Status 或重开项目。

@@ -11,7 +11,7 @@
 | 索引与 PSI 只能在读锁下访问 | 快照服务要求调用方持有 read action；启动预热使用 `ReadAction.nonBlocking` |
 | 索引构建期间数据不完整 | 依赖索引的导航、补全、检查在 `DumbService.isDumb` 时直接返回空结果 |
 | 全量扫描源码成本高 | 用项目级快照缓存，按 VFS 修改计数惰性失效 |
-| `cargo metadata` 需要锁文件且依赖已下载 | 只在 Cargo.lock 存在时以 `--offline --locked` 解析；失败退回本地 path 扫描 |
+| `cargo metadata` 需要锁文件且依赖已下载 | 只在 Cargo.lock 存在时以 `--offline --locked` 解析；失败后按 Cargo.lock 在 registry 源码目录中直接定位，仍失败退回本地 path 扫描 |
 
 ## 2. 分层与数据流
 
@@ -19,7 +19,7 @@
 |----|------|
 | `config.text` | TOML 键扫描（`TomlKeys`）、光标所在键（`TomlKeyAtCaret`）、换行归一 |
 | `config.rust` | Rust 结构体/字段/类型形状解析（`RustConfigStructs`）、调用点前缀绑定（`RustConfigBindings`）、路径解析（`ConfigStructResolver`） |
-| `config.cargo` | 提取 Cargo.toml 中的 path 依赖；通过 cargo metadata 解析 path / crates.io / git 依赖源码根 |
+| `config.cargo` | 提取 Cargo.toml 中的 path 依赖；通过 cargo metadata 解析 path / crates.io / git 依赖源码根，metadata 失败时按 Cargo.lock 定位本地 registry 源码 |
 | `config.index` | 平台文件索引 `ApplicationTomlIndex`、查询入口 `ConfigKeyIndex`、配置结构体快照 `ConfigStructIndexService` |
 | `config.navigation` / `config.completion` | 配置跳转与补全扩展点 |
 | `config.icon` | 命中项目时 `application*.toml` 的文件图标提供器（`SimpleStarterTomlIconProvider`） |
@@ -107,8 +107,8 @@ sequenceDiagram
 扫描范围一致：
 
 - `ProjectFileIndex.iterateContent` 遍历项目内容根，读取 `*.rs`，并收集 `Cargo.toml`；
-- `CargoDependencySources` 对这些 manifest 调用 `cargo metadata --format-version 1 --offline --locked`，过滤 `simple-starter` / `simple-starter-*` 包，把 `manifest_path` 所在目录加入扫描根。crates.io 与 git 依赖由此进入索引；只解析顶层 workspace manifest，避免成员 crate 重复执行。没有 Cargo.lock、cargo 不可用或离线解析失败时不产生额外根；
-- cargo metadata 的结果按 Cargo.toml / Cargo.lock 修改戳缓存，进程在后台线程执行；索引只比较 `currentVersion()`，不会因为保存一个 Rust 文件就重启 cargo。解析失败时保留失败标记，后续查询按 60 秒冷却重试，让首次构建后下载完成的依赖源码自动进入索引；
+- `CargoDependencySources` 对这些 manifest 调用 `cargo metadata --format-version 1 --offline --locked`，过滤 `simple-starter` / `simple-starter-*` 包，把 `manifest_path` 所在目录加入扫描根。crates.io 与 git 依赖由此进入索引；只解析顶层 workspace manifest（自 manifest 的祖父目录向上查找祖先 Cargo.toml，避免把自身误判为成员 crate），避免成员 crate 重复执行。metadata 失败时（镜像索引未同步、cargo 不可用、锁文件刚更新等），读取 Cargo.lock 中的包名与版本，在 `CARGO_HOME/registry/src/*/<包名>-<版本>` 下取第一个带 `.cargo-ok` 标记的完整源码目录（半解压目录会被跳过）；两者都没有时才不产生额外根；
+- cargo metadata 的结果按 Cargo.toml / Cargo.lock 修改戳缓存，进程在后台线程执行；索引只比较 `currentVersion()`，不会因为保存一个 Rust 文件就重启 cargo。解析失败时输出 INFO 日志并保留失败标记，后续查询按 60 秒冷却重试，让首次构建后下载完成的依赖源码自动进入索引；源码根变化后自动重启守护分析，已打开的 Rust 文件的注入图标随之更新；
 - 本地 path 扫描作为兜底：「依赖/补丁表」指 Cargo.toml 中表头包含 `dependencies` 或 `patch` 的段，例如 `[dependencies]`、`[dev-dependencies]`、`[build-dependencies]`、`[target.'cfg(...)'.dependencies]`、`[patch.crates-io]`。插件提取其中的 `path = "…"`（独立行或内联表 `alias = { path = "…" }`），相对 manifest 所在目录解析；
 - 解析出的目录若已在项目内容根内，`iterateContent` 已覆盖，不再重复；若在内容根外（本地框架仓库、cargo registry、git checkout），加入待扫描队列，随后用显式栈（`ArrayDeque`）遍历，跳过 `target` 与点目录，并继续收集其中 Cargo.toml 的 path 依赖；
 - 用已见路径集合避免重复读取。
@@ -149,6 +149,7 @@ sequenceDiagram
     participant B as 线程池 / ReadAction
     participant M as CargoDependencySources
     participant S as ConfigStructIndexService
+    participant I as InjectionIndexService
 
     P->>A: execute(project)（项目启动活动）
     A->>D: detect()（readAction）
@@ -160,13 +161,16 @@ sequenceDiagram
         M-->>B: 依赖源码根已缓存
         B->>S: snapshot()（ReadAction.nonBlocking）
         S-->>B: Snapshot
-        B->>B: INFO 日志输出配置结构体清单
+        B->>B: INFO 日志输出 configs / files / roots
+        B->>I: snapshot()（ReadAction.nonBlocking）
+        I-->>B: Snapshot
+        B->>B: INFO 日志输出 registrations / files / roots
     else 未命中
         A->>A: DEBUG 日志
     end
 ```
 
-预热先刷新依赖源码根，再覆盖配置结构体索引，避免首次 TOML 反跳在守护线程上全量扫描；注入索引仍在首次注入类功能触发时惰性构建。
+预热先刷新依赖源码根，再依次构建配置结构体与注入索引，避免首次 TOML 反跳、注入图标在守护线程上全量扫描。两条回执分别输出 `config struct index ready` 与 `injection index ready`，包含扫描文件数和实际依赖源码根，用于确认 cargo 依赖是否进入索引范围；`LOG.info` 只写入 IDE 日志文件（`runIde` 为沙箱 `log_runIde/idea.log`，安装版为 `Help → Show Log in Explorer`），Gradle 控制台不显示。
 
 ## 4. 动作与 IDEA 触发周期
 
@@ -174,7 +178,7 @@ sequenceDiagram
 
 | 功能 | 扩展点 | IDEA 触发周期 | 入口方法 | 作用 | 使用的索引 |
 |------|--------|---------------|----------|------|------------|
-| 打开项目探测 | `postStartupActivity` | 项目打开后的启动活动，一次 | `ProjectActivity.execute(Project)` | 输出探测回执；命中时预热依赖源码根与配置快照 | 即时扫描 Cargo.toml；cargo metadata；配置快照 |
+| 打开项目探测 | `postStartupActivity` | 项目打开后的启动活动，一次 | `ProjectActivity.execute(Project)` | 输出探测回执；命中时预热依赖源码根与配置、注入快照 | 即时扫描 Cargo.toml；cargo metadata；配置与注入快照 |
 | 手动探测 | `AnAction` | 菜单展示 / 点击 | `update(AnActionEvent)` / `actionPerformed(AnActionEvent)` | 重新扫描依赖并弹出通知；结果变化时刷新文件图标 | 即时扫描，结果回写缓存 |
 | 文件图标 | `fileIconProvider` | 文件展示（项目树、标签、搜索等）每次取图标 | `FileIconProvider.getIcon(VirtualFile, int, Project?)` | 命中项目时为 `application*.toml` 返回专属图标 | 探测缓存（不触发扫描） |
 | TOML 键索引 | `fileBasedIndex` | 项目索引与增量索引阶段 | `DataIndexer.map(FileContent)` | 为配置前向跳转提供持久化的键位置 | 自身即索引 |
@@ -324,14 +328,14 @@ sequenceDiagram
 - **读锁**：快照服务内部不主动加读锁，调用方负责。启动预热使用 `ReadAction.nonBlocking`；守护分析、跳转、补全本身运行在读锁内。
 - **dumb mode**：所有需要索引的入口先检查 `DumbService.isDumb`，构建期间返回空结果，索引就绪后平台会重新触发高亮/检查。
 - **快照失效**：以 `VirtualFileManager.modificationCount` 和依赖根版本为准。前者是应用级的 VFS 修改计数，粒度是「任意文件变化」；后者在 cargo metadata 后台刷新完成且源码根变化时递增。重建成本是一次全量文本扫描，收益是无需维护文件级监听，也不会读到半更新状态。
-- **依赖根缓存**：cargo metadata 的结果按 Cargo.toml / Cargo.lock 修改戳缓存，只有根版本变化才让快照重建；cargo 进程在后台线程执行，不放在读锁内，避免保存文件时阻塞编辑。
+- **依赖根缓存**：cargo metadata 的结果按 Cargo.toml / Cargo.lock 修改戳缓存，只有根版本变化才让快照重建；cargo 进程在后台线程执行，不放在读锁内，避免保存文件时阻塞编辑。刷新完成且根版本变化时重启守护分析，触发注入图标重算；
 - **不可变快照**：重建时构造新对象整体替换，读线程不会观察到部分构建的集合。
 - **反向映射惰性**：只有反向功能会触发全量反向聚合，普通前向导航不承担这部分成本。
 
 ## 7. 边界与取舍
 
 - 宏展开后生成的声明不在源码文本中，插件无法索引；只识别源码里直接书写的宏。
-- 扫描范围是项目内容根 + `cargo metadata` 解析出的 simple-starter 依赖源码（本地 `path`、crates.io、git）。metadata 只在 Cargo.lock 存在时以 `--offline --locked` 执行，不联网也不改写锁文件；crates.io 源码未下载、没有锁文件、cargo 不可用或离线解析失败时退回本地 path 扫描，此时框架内部声明不参与索引，跨 crate 导航、内建配置补全与注入名检查会缺少目标或产生误报。
+- 扫描范围是项目内容根 + `cargo metadata` 解析出的 simple-starter 依赖源码（本地 `path`、crates.io、git）。metadata 只在 Cargo.lock 存在时以 `--offline --locked` 执行，不联网也不改写锁文件；metadata 失败时按 Cargo.lock 记录的包名与版本在 `CARGO_HOME/registry/src` 下定位已下载源码。crates.io 源码未下载、没有锁文件、cargo 不可用或离线解析失败时退回本地 path 扫描，此时框架内部声明不参与索引，跨 crate 导航、内建配置补全与注入名检查会缺少目标或产生误报。
 - 文件图标依赖启动探测写下的缓存：项目打开瞬间先显示默认 TOML 图标，探测完成后重绘项目树与标签；会话中新增依赖需重新探测或重开项目。
 - 注入只支持 `Arc<T>` / `Arc<dyn T>` / `Vec<Arc<dyn T>>`，`Option<Arc<T>>`、引用、其他包装类型视为不支持。
 - provider 的注册类型取返回值 `Result<T, _>` 的内层 `T`；其他返回包装不做拆解。
@@ -347,6 +351,8 @@ sequenceDiagram
 | `TomlKeysTest` / `TomlKeyAtCaretTest` | 表头、点分键、引号键、多行字符串、跨行值与光标命中 |
 | `CargoPathDependenciesTest` | 依赖/补丁表中的 path 提取 |
 | `CargoMetadataTest` | simple-starter 包过滤、manifest → 源码目录、Windows 路径、离线锁定参数、非法 JSON |
+| `CargoLockTest` | Cargo.lock 包解析去重、多镜像完整目录选择、半解压目录跳过 |
+| `CargoDependencySourcesTest` | workspace 根判定：单 manifest、嵌套 crate、并列 crate、Windows 反斜杠路径 |
 | `RustConfigStructsTest` / `RustConfigBindingsTest` | 结构体、字段、类型形状、调用点前缀绑定 |
 | `RustConfigPathAtCaretTest` | 属性参数、配置 API、方法/函数参数位置识别 |
 | `ConfigCompletionFieldsTest` / `TomlCompletionContextTest` | 表路径字段合并、补全上下文判定 |
