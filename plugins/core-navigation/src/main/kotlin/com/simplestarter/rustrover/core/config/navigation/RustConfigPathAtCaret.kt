@@ -332,7 +332,7 @@ object RustConfigPathAtCaret {
     }
 
     private val CONFIGURATION_ATTRIBUTE =
-        Regex("""#\[\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*configuration\s*\(""")
+        Regex("""#\[\s*(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*configuration\s*\(""")
 
     private const val CONTEXT_WINDOW = 2000
     private const val MAX_PATH_LENGTH = 256

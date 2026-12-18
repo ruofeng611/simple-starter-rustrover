@@ -16,13 +16,14 @@ internal fun <T> reverseInjectionUses(
     uses: List<InjectionUse<T>>,
     registrations: List<ComponentRegistration>,
     traitImpls: Map<String, Set<String>>,
+    aspectTypes: Set<String> = emptySet(),
 ): Map<ComponentRegistration, List<T>> {
     val result = IdentityHashMap<ComponentRegistration, MutableList<T>>()
     val available = InjectionResolver.availableRegistrations(registrations, traitImpls)
     for (use in uses) {
         val kind = InjectionResolver.kindOf(use.site)
         if (kind == InjectKind.Unsupported) continue
-        for (registration in InjectionResolver.resolveAmong(kind, available, traitImpls)) {
+        for (registration in InjectionResolver.resolveAmong(kind, available, traitImpls, aspectTypes)) {
             result.getOrPut(registration) { ArrayList() } += use.payload
         }
     }

@@ -224,7 +224,7 @@ object RustConfigStructs {
     }
 
     private val CONFIGURATION_ATTRIBUTE =
-        Regex("""^\s*(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*configuration\s*\(""")
+        Regex("""^\s*(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*configuration\s*\(""")
 
     private val CLEARING_KEYWORDS = setOf(
         "fn", "enum", "trait", "impl", "mod", "use", "const", "static", "type", "macro_rules",

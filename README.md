@@ -8,7 +8,7 @@
 
 | 模块 | 状态 | 能力 |
 |------|------|------|
-| `plugins/core-navigation` | 0.1.1，可用 | 项目依赖探测；`application*.toml` 专属文件图标；Rust ↔ `application*.toml` 双向跳转与 TOML 补全；`#[inject]` 与注册声明的双向跳转、gutter 图标、组件名补全与检查 |
+| `plugins/core-navigation` | 0.3.0，可用 | 项目依赖探测；`application*.toml` 专属文件图标；Rust ↔ `application*.toml` 双向跳转与 TOML 补全；`#[inject]` 与注册声明的双向跳转、gutter 图标、组件名补全与检查；`#[aspect]` 代理的 trait 注入解析；`#[aspect(advice = [...])]` / `#[advise(...)]` 的 advice 跳转与补全；被代理方法的 advice 实现跳转图标 |
 
 模块详情：
 
@@ -63,7 +63,7 @@ rustRoverHome=C:/path/to/RustRover
 打包产物：
 
 ```text
-plugins/core-navigation/build/distributions/simple-starter-core-navigation-0.1.1.zip
+plugins/core-navigation/build/distributions/simple-starter-core-navigation-0.3.0.zip
 ```
 
 本地安装：RustRover → `Settings` → `Plugins` → 齿轮菜单 → `Install Plugin from Disk...`，选择上述 zip，重启 IDE。

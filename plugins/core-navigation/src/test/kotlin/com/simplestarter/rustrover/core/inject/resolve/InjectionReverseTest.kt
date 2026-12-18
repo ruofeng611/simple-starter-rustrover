@@ -112,4 +112,21 @@ class InjectionReverseTest {
         assertTrue(result.keys.any { it === first })
         assertTrue(result.keys.any { it === second })
     }
+
+    @Test
+    fun `aspect-proxied registration receives trait sites only`() {
+        val impl = component("GreetingServiceImpl")
+        val sites = listOf(
+            site("Consumer", "service", "Arc<dyn GreetingService>"),
+            site("Consumer", "concrete", "Arc<GreetingServiceImpl>"),
+        )
+        val result = reverseInjectionUses(
+            sites.map { InjectionUse(it.fieldName, it) },
+            listOf(impl),
+            mapOf("GreetingServiceImpl" to setOf("GreetingService")),
+            setOf("GreetingServiceImpl"),
+        )
+
+        assertEquals(listOf("service"), result[impl])
+    }
 }

@@ -96,4 +96,23 @@ class InjectNameCandidatesTest {
             ).isEmpty(),
         )
     }
+
+    @Test
+    fun `concrete candidates exclude aspect-proxied types`() {
+        val registrations = listOf(component("GreetingServiceImpl"))
+        val impls = mapOf("GreetingServiceImpl" to setOf("GreetingService"))
+
+        val traitKind = InjectionResolver.kindOf(site("Arc<dyn GreetingService>", "missing"))
+        val concreteKind = InjectionResolver.kindOf(site("Arc<GreetingServiceImpl>", "missing"))
+
+        assertEquals(
+            listOf("GreetingServiceImpl"),
+            InjectNameCandidates.forKind(traitKind, registrations, impls, setOf("GreetingServiceImpl"))
+                .map { it.name },
+        )
+        assertTrue(
+            InjectNameCandidates.forKind(concreteKind, registrations, impls, setOf("GreetingServiceImpl"))
+                .isEmpty(),
+        )
+    }
 }

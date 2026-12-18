@@ -198,4 +198,315 @@ class RustInjectionModelTest {
         assertEquals(ConditionSpec.MissingTrait("CacheService"), registrations[1].condition)
         assertEquals(ConditionSpec.Unknown, registrations[2].condition)
     }
+
+    @Test
+    fun `parses aspect impl as trait impl and records proxied type`() {
+        val text = """
+            #[component]
+            pub struct GreetingServiceImpl;
+
+            #[aspect(advice = [GlobalFirstAspect], mode = "simple")]
+            #[async_trait]
+            impl GreetingService for GreetingServiceImpl {
+                #[advise(LocalFirstAspect)]
+                async fn greet(&self) -> anyhow::Result<String> {
+                    Ok("hello".to_string())
+                }
+            }
+        """.trimIndent()
+
+        val source = RustInjectionModel.parse(text)
+
+        assertEquals(listOf(TraitImpl("GreetingServiceImpl", "GreetingService")), source.traitImpls)
+        assertEquals(setOf("GreetingServiceImpl"), source.aspectTypes)
+        assertEquals(listOf("GreetingServiceImpl"), source.registrations.map { it.typeName })
+    }
+
+    @Test
+    fun `parses positional component and provider names`() {
+        val text = """
+            #[component("UserReportService")]
+            pub struct ReportService;
+
+            #[provider("userPool", primary)]
+            pub fn pool_factory() -> ConnPool {
+                ConnPool
+            }
+
+            #[configuration("database")]
+            struct DbConfig {
+                path: String,
+            }
+        """.trimIndent()
+
+        val registrations = RustInjectionModel.parse(text).registrations
+
+        assertEquals("UserReportService", registrations[0].name)
+        assertEquals("userPool", registrations[1].name)
+        assertTrue(registrations[1].primary)
+        // 配置的位置参数是前缀，组件名仍取结构体名
+        assertEquals("DbConfig", registrations[2].name)
+    }
+
+    @Test
+    fun `parses qualified path attributes`() {
+        val text = """
+            #[simple_starter_core::component(name = "QualifiedService")]
+            pub struct QualifiedService {
+                #[simple_starter_core::inject(name = "JsonParser")]
+                parser: Arc<dyn FileParser>,
+            }
+
+            #[simple_starter_core::provider("qualifiedPool")]
+            pub fn pool() -> ConnPool {
+                ConnPool
+            }
+        """.trimIndent()
+
+        val source = RustInjectionModel.parse(text)
+
+        assertEquals(listOf("QualifiedService", "qualifiedPool"), source.registrations.map { it.name })
+        assertEquals(listOf("JsonParser"), source.sites.map { it.requestedName })
+    }
+
+    @Test
+    fun `parses sync provider returning component type directly`() {
+        val text = """
+            #[provider]
+            pub fn simple_pool(cfg: Arc<DbConfig>) -> ConnPool {
+                ConnPool::new(&cfg)
+            }
+        """.trimIndent()
+
+        val source = RustInjectionModel.parse(text)
+
+        val registration = source.registrations.single()
+        assertEquals("ConnPool", registration.typeName)
+        assertEquals("ConnPool", registration.name)
+        assertEquals(listOf("cfg"), source.sites.map { it.fieldName })
+    }
+
+    @Test
+    fun `parses aspect advice lists and method advise with offsets`() {
+        val text = """
+            #[aspect(mode = "simple", advice = [SimpleGlobalAspect, crate::aop::SimpleLocalAspect])]
+            #[async_trait]
+            impl SimpleGreetingService for SimpleGreetingServiceImpl {
+                #[advise(SimpleLocalAspect)]
+                async fn greet(&self) {}
+            }
+        """.trimIndent()
+
+        val source = RustInjectionModel.parse(text)
+
+        assertEquals(2, source.adviceLists.size)
+        val aspectList = source.adviceLists[0]
+        assertEquals(AspectMode.SIMPLE, aspectList.mode)
+        assertEquals(listOf("SimpleGlobalAspect", "SimpleLocalAspect"), aspectList.mentions.map { it.typeName })
+        assertEquals(
+            listOf("SimpleGlobalAspect", "crate::aop::SimpleLocalAspect"),
+            aspectList.mentions.map { text.substring(it.start, it.end) },
+        )
+        assertTrue(aspectList.mentions.all { it.mode == AspectMode.SIMPLE })
+
+        val adviseList = source.adviceLists[1]
+        assertEquals(AspectMode.SIMPLE, adviseList.mode)
+        val advise = adviseList.mentions.single()
+        assertEquals("SimpleLocalAspect", advise.typeName)
+        assertEquals("SimpleLocalAspect", text.substring(advise.start, advise.end))
+        assertTrue(source.aspectTypes.contains("SimpleGreetingServiceImpl"))
+        val method = source.proxiedMethods.single()
+        assertEquals("greet", method.methodName)
+        assertEquals(AspectMode.SIMPLE, method.mode)
+        assertEquals(listOf("SimpleGlobalAspect", "SimpleLocalAspect"), method.adviceTypeNames)
+        assertEquals(text.indexOf("greet"), method.nameOffset)
+    }
+
+    @Test
+    fun `parses multiline typed advice lists and defaults to typed mode`() {
+        val text = """
+            #[aspect(advice = [
+                GlobalFirstAspect,
+                GlobalSecondAspect,
+            ])]
+            #[async_trait]
+            impl GreetingService for GreetingServiceImpl {
+                #[advise(LocalFirstAspect, LocalSecondAspect)]
+                async fn greet(&self) {}
+            }
+        """.trimIndent()
+
+        val source = RustInjectionModel.parse(text)
+
+        assertEquals(2, source.adviceLists.size)
+        val aspectList = source.adviceLists[0]
+        assertEquals(AspectMode.TYPED, aspectList.mode)
+        assertEquals(listOf("GlobalFirstAspect", "GlobalSecondAspect"), aspectList.mentions.map { it.typeName })
+        assertEquals(
+            listOf("GlobalFirstAspect", "GlobalSecondAspect"),
+            aspectList.mentions.map { text.substring(it.start, it.end) },
+        )
+        val adviseList = source.adviceLists[1]
+        assertEquals(AspectMode.TYPED, adviseList.mode)
+        assertEquals(listOf("LocalFirstAspect", "LocalSecondAspect"), adviseList.mentions.map { it.typeName })
+        assertTrue(source.adviceLists.flatMap { it.mentions }.all { it.mode == AspectMode.TYPED })
+    }
+
+    @Test
+    fun `parses empty advice list ranges for completion`() {
+        val text = """
+            #[aspect(advice = [])]
+            impl GreetingService for GreetingServiceImpl {
+                #[advise()]
+                async fn greet(&self) {}
+            }
+        """.trimIndent()
+
+        val lists = RustInjectionModel.parse(text).adviceLists
+
+        assertEquals(2, lists.size)
+        assertTrue(lists.all { it.mentions.isEmpty() })
+        assertTrue(lists.all { it.start == it.end })
+        assertEquals(text.indexOf("advice = [") + "advice = [".length, lists[0].start)
+        assertEquals(text.indexOf("#[advise(") + "#[advise(".length, lists[1].start)
+    }
+
+    @Test
+    fun `records plain Around and SimpleAspect impls without marking them injectable`() {
+        val text = """
+            #[component]
+            pub struct GlobalFirstAspect;
+
+            #[async_trait]
+            impl Around for GlobalFirstAspect {
+                async fn around(&self) {}
+            }
+
+            #[component]
+            pub struct SimpleGlobalAspect;
+
+            #[async_trait]
+            impl SimpleAspect for SimpleGlobalAspect {
+                async fn before(&self) {}
+            }
+        """.trimIndent()
+
+        val source = RustInjectionModel.parse(text)
+
+        assertEquals(
+            listOf(
+                TraitImpl("GlobalFirstAspect", "Around"),
+                TraitImpl("SimpleGlobalAspect", "SimpleAspect"),
+            ),
+            source.adviceImpls.map { TraitImpl(it.typeName, it.traitName) },
+        )
+        assertTrue(source.traitImpls.isEmpty())
+    }
+
+    @Test
+    fun `records advice impl declaration and implemented method offsets`() {
+        val text = """
+            #[component]
+            pub struct GlobalFirstAspect;
+
+            #[async_trait]
+            impl Around for GlobalFirstAspect {
+                async fn around(&self) {}
+            }
+
+            #[component]
+            pub struct SimpleGlobalAspect;
+
+            #[async_trait]
+            impl SimpleAspect for SimpleGlobalAspect {
+                async fn before(&self) {}
+                async fn after(&self) {}
+            }
+        """.trimIndent()
+
+        val source = RustInjectionModel.parse(text)
+
+        assertEquals(2, source.adviceImpls.size)
+        val around = source.adviceImpls[0]
+        assertEquals("GlobalFirstAspect", around.typeName)
+        assertEquals("Around", around.traitName)
+        assertEquals(text.indexOf("GlobalFirstAspect", text.indexOf("impl Around")), around.declarationOffset)
+        assertEquals(mapOf("around" to text.indexOf("around(")), around.methodOffsets)
+
+        val simple = source.adviceImpls[1]
+        assertEquals("SimpleGlobalAspect", simple.typeName)
+        assertEquals("SimpleAspect", simple.traitName)
+        assertEquals(
+            mapOf(
+                "before" to text.indexOf("before("),
+                "after" to text.indexOf("after("),
+            ),
+            simple.methodOffsets,
+        )
+    }
+
+    @Test
+    fun `records proxied methods with combined advice and skips nested functions`() {
+        val text = """
+            #[aspect(advice = [GlobalFirstAspect])]
+            #[async_trait]
+            impl GreetingService for GreetingServiceImpl {
+                #[advise(LocalFirstAspect)]
+                async fn greet(&self) {
+                    fn nested() {}
+                }
+
+                async fn raw(&self) {}
+            }
+        """.trimIndent()
+
+        val methods = RustInjectionModel.parse(text).proxiedMethods
+
+        assertEquals(listOf("greet", "raw"), methods.map { it.methodName })
+        assertEquals(listOf("GlobalFirstAspect", "LocalFirstAspect"), methods[0].adviceTypeNames)
+        assertEquals(listOf("GlobalFirstAspect"), methods[1].adviceTypeNames)
+        assertTrue(methods.all { it.mode == AspectMode.TYPED })
+        assertEquals(text.indexOf("greet(&self)"), methods[0].nameOffset)
+        assertEquals(text.indexOf("raw(&self)"), methods[1].nameOffset)
+    }
+
+    @Test
+    fun `skips commented and macro quoted advise attributes inside aspect impl`() {
+        val text = """
+            #[aspect(advice = [RealAspect])]
+            impl GreetingService for GreetingServiceImpl {
+                // #[advise(CommentedAspect)]
+                #[allow(dead_code)]
+                async fn greet(&self) {
+                    let _ = quote! {
+                        #[advise(QuotedAspect)]
+                        fn generated() {}
+                    };
+                }
+            }
+
+            #[advise(OutsideAspect)]
+            fn helper() {}
+        """.trimIndent()
+
+        val lists = RustInjectionModel.parse(text).adviceLists
+
+        assertEquals(1, lists.size)
+        assertEquals(listOf("RealAspect"), lists.single().mentions.map { it.typeName })
+    }
+
+    @Test
+    fun `mentions attributes with plain and qualified paths`() {
+        val plain = "#[inject]\nfield: Arc<T>"
+        val qualified = "#[simple_starter_core::inject(name = \"x\")]\nfield: Arc<T>"
+        val docExample = "/// 示例：\n/// #[inject]\nfield: Arc<T>"
+
+        assertTrue(mentionsAttribute(plain, "inject"))
+        assertTrue(mentionsAttribute(qualified, "inject"))
+        assertTrue(mentionsAttribute("#[::simple_starter_core::component]", "component"))
+        assertTrue(!mentionsAttribute(plain, "provider"))
+        // 只做保守剪枝：文档注释里的示例命中后由解析阶段忽略
+        assertTrue(mentionsAttribute(docExample, "inject"))
+        assertTrue(!mentionsAttribute("fn component_name() {}", "component"))
+    }
 }

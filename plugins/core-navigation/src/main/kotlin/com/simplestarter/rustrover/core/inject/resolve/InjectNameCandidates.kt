@@ -14,6 +14,7 @@ object InjectNameCandidates {
         kind: InjectKind,
         registrations: List<ComponentRegistration>,
         traitImpls: Map<String, Set<String>>,
+        aspectTypes: Set<String> = emptySet(),
     ): List<ComponentRegistration> {
         val available = InjectionResolver.availableRegistrations(registrations, traitImpls)
         return when (kind) {
@@ -21,7 +22,7 @@ object InjectNameCandidates {
                 available.filter { traitImpls[it.typeName]?.contains(kind.traitName) == true }
 
             is InjectKind.Concrete ->
-                available.filter { it.typeName == kind.typeName }
+                available.filter { it.typeName == kind.typeName && it.typeName !in aspectTypes }
 
             is InjectKind.AllOfTrait, InjectKind.Unsupported -> emptyList()
         }.distinctBy { it.name }.sortedBy { it.name }

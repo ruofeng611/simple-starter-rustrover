@@ -32,8 +32,9 @@ object InjectionResolver {
         kind: InjectKind,
         registrations: List<ComponentRegistration>,
         traitImpls: Map<String, Set<String>>,
+        aspectTypes: Set<String> = emptySet(),
     ): List<ComponentRegistration> =
-        resolveAmong(kind, availableRegistrations(registrations, traitImpls), traitImpls)
+        resolveAmong(kind, availableRegistrations(registrations, traitImpls), traitImpls, aspectTypes)
 
     /**
      * 按注册期条件剔除可静态判定的退位项。
@@ -53,6 +54,7 @@ object InjectionResolver {
         kind: InjectKind,
         available: List<ComponentRegistration>,
         traitImpls: Map<String, Set<String>>,
+        aspectTypes: Set<String> = emptySet(),
     ): List<ComponentRegistration> = when (kind) {
         InjectKind.Unsupported -> emptyList()
 
@@ -69,7 +71,8 @@ object InjectionResolver {
         }
 
         is InjectKind.Concrete -> {
-            val ofType = available.filter { it.typeName == kind.typeName }
+            // `#[aspect]` 代理后的处理器以代理类型登记，具体类型注入在运行期解析不到
+            val ofType = available.filter { it.typeName == kind.typeName && it.typeName !in aspectTypes }
             when {
                 kind.requestedName != null -> ofType.filter { it.name == kind.requestedName }
 

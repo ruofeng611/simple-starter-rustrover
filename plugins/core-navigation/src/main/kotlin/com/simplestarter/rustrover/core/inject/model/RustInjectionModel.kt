@@ -44,6 +44,41 @@ data class ComponentRegistration(
 /** `#[injectable] impl Trait for Type` 建立的 trait → 实现类型映射。 */
 data class TraitImpl(val typeName: String, val traitName: String)
 
+/** `#[aspect]` 的 advice 形态：`typed` 读取参数与返回值，`simple` 只有 before/after。 */
+enum class AspectMode { TYPED, SIMPLE }
+
+/** 一处 advice 类型引用：`#[aspect(advice = [...])]` 列表项或 `#[advise(...)]` 参数。 */
+data class AdviceMention(
+    val typeName: String,
+    val start: Int,
+    val end: Int,
+    val mode: AspectMode,
+)
+
+/** 一个 advice 类型列表的可编辑区间 [start, end)；空列表时 start == end。 */
+data class AdviceList(
+    val start: Int,
+    val end: Int,
+    val mode: AspectMode,
+    val mentions: List<AdviceMention>,
+)
+
+/** `#[aspect]` impl 内被代理的方法及其生效的 advice 类型（impl 级 + 方法级）。 */
+data class ProxiedMethod(
+    val methodName: String,
+    val nameOffset: Int,
+    val mode: AspectMode,
+    val adviceTypeNames: List<String>,
+)
+
+/** `impl Around / impl SimpleAspect for Type` 的声明与实现方法位置。 */
+data class AdviceImpl(
+    val typeName: String,
+    val traitName: String,
+    val declarationOffset: Int,
+    val methodOffsets: Map<String, Int>,
+)
+
 /** `#[inject]` 字段或 provider 函数参数。 */
 data class InjectionSite(
     val ownerName: String,
@@ -61,6 +96,14 @@ data class InjectionSource(
     val registrations: List<ComponentRegistration>,
     val traitImpls: List<TraitImpl>,
     val sites: List<InjectionSite>,
+    /** 带 `#[aspect]` 代理的类型：仅可按 trait 注入，具体类型注入在运行期不可用。 */
+    val aspectTypes: Set<String> = emptySet(),
+    /** `#[aspect(advice = [...])]` 与 `#[advise(...)]` 中的 advice 类型列表。 */
+    val adviceLists: List<AdviceList> = emptyList(),
+    /** 源码中的 `impl Around / impl SimpleAspect` 声明与实现方法。 */
+    val adviceImpls: List<AdviceImpl> = emptyList(),
+    /** `#[aspect]` impl 内被代理的方法及其生效的 advice 类型。 */
+    val proxiedMethods: List<ProxiedMethod> = emptyList(),
 )
 
 /**
@@ -76,7 +119,11 @@ object RustInjectionModel {
         val text = normalizeLineSeparators(rawText)
         val registrations = ArrayList<ComponentRegistration>()
         val traitImpls = ArrayList<TraitImpl>()
+        val aspectTypes = HashSet<String>()
         val sites = ArrayList<InjectionSite>()
+        val adviceLists = ArrayList<AdviceList>()
+        val adviceImpls = ArrayList<AdviceImpl>()
+        val proxiedMethods = ArrayList<ProxiedMethod>()
         val attributes = ArrayList<Attribute>()
         var i = 0
         val limit = text.length
@@ -116,7 +163,7 @@ object RustInjectionModel {
                                 when {
                                     component != null -> registrations += ComponentRegistration(
                                         typeName = parsed.name,
-                                        name = namedArgument(component) ?: parsed.name,
+                                        name = declaredName(component, parsed.name),
                                         primary = false,
                                         kind = RegistrationKind.COMPONENT,
                                         declarationOffset = parsed.nameOffset,
@@ -157,16 +204,22 @@ object RustInjectionModel {
                         }
 
                         word == "impl" -> {
+                            val aspect = attributes.lastOrNull { it.name == "aspect" }
                             val injectable = attributes.any { it.name == "injectable" }
                             attributes.clear()
-                            if (injectable) {
-                                val parsed = parseTraitImpl(text, end, limit)
-                                if (parsed != null) {
-                                    parsed.impl?.let { traitImpls += it }
-                                    i = parsed.end
-                                } else {
-                                    i = end
+                            val parsed = parseImpl(text, end, aspect, limit)
+                            if (parsed != null) {
+                                val impl = parsed.impl
+                                if (impl != null) {
+                                    if (injectable || aspect != null) {
+                                        traitImpls += impl
+                                        if (aspect != null) aspectTypes += impl.typeName
+                                    }
+                                    parsed.adviceImpl?.let { adviceImpls += it }
                                 }
+                                adviceLists += parsed.adviceLists
+                                proxiedMethods += parsed.proxiedMethods
+                                i = parsed.end
                             } else {
                                 val body = findBodyStart(text, end, limit)
                                 i = if (body >= 0 && text[body] == '{') {
@@ -199,7 +252,15 @@ object RustInjectionModel {
                 else -> i++
             }
         }
-        return InjectionSource(registrations, traitImpls, sites)
+        return InjectionSource(
+            registrations = registrations,
+            traitImpls = traitImpls,
+            sites = sites,
+            aspectTypes = aspectTypes,
+            adviceLists = adviceLists,
+            adviceImpls = adviceImpls,
+            proxiedMethods = proxiedMethods,
+        )
     }
 
     private data class ParsedStruct(
@@ -215,7 +276,24 @@ object RustInjectionModel {
         val end: Int,
     )
 
-    private data class ParsedImpl(val impl: TraitImpl?, val end: Int)
+    private data class ParsedImpl(
+        val impl: TraitImpl?,
+        val end: Int,
+        val adviceLists: List<AdviceList> = emptyList(),
+        val adviceImpl: AdviceImpl? = null,
+        val proxiedMethods: List<ProxiedMethod> = emptyList(),
+    )
+
+    private data class ImplMethod(
+        val name: String,
+        val nameOffset: Int,
+        val adviseLists: List<AdviceList>,
+    )
+
+    private data class ImplBodyScan(
+        val methods: List<ImplMethod> = emptyList(),
+        val adviseLists: List<AdviceList> = emptyList(),
+    )
 
     private fun parseAttribute(text: String, start: Int, close: Int): Attribute {
         val content = text.substring(start + 2, close)
@@ -434,7 +512,7 @@ object RustInjectionModel {
             } else {
                 ComponentRegistration(
                     typeName = typeName,
-                    name = namedArgument(provider) ?: typeName,
+                    name = declaredName(provider, typeName),
                     primary = hasPrimaryFlag(provider),
                     kind = RegistrationKind.PROVIDER,
                     declarationOffset = fnNameOffset,
@@ -537,7 +615,7 @@ object RustInjectionModel {
         return site(ownerName, name, skipTriviaForward(text, nameStart, colon), inject, typeText)
     }
 
-    private fun parseTraitImpl(text: String, from: Int, limit: Int): ParsedImpl? {
+    private fun parseImpl(text: String, from: Int, aspect: Attribute?, limit: Int): ParsedImpl? {
         var i = skipTriviaForward(text, from, limit)
         if (i < limit && text[i] == '<') {
             i = skipAngles(text, i, limit) ?: return null
@@ -546,9 +624,11 @@ object RustInjectionModel {
         val bodyStart = findBodyStart(text, i, limit)
         if (bodyStart < 0) return null
 
+        val headerStart = i
         val header = text.substring(i, bodyStart)
         val forIndex = findTopLevelWord(header, "for")
         var impl: TraitImpl? = null
+        var typeNameOffset = bodyStart
         if (forIndex >= 0) {
             val traitText = header.substring(0, forIndex).trim()
             var typeText = header.substring(forIndex + "for".length).trim()
@@ -557,9 +637,245 @@ object RustInjectionModel {
             val traitName = shortTypeName(traitText)
             val typeName = shortTypeName(typeText)
             if (traitName.isNotEmpty() && typeName.isNotEmpty()) impl = TraitImpl(typeName, traitName)
+            typeNameOffset = skipTriviaForward(text, headerStart + forIndex + "for".length, bodyStart)
         }
         val end = if (text[bodyStart] == '{') skipBracedBlock(text, bodyStart, limit) else bodyStart + 1
-        return ParsedImpl(impl, end)
+        val hasBody = text[bodyStart] == '{'
+        val interiorEnd = if (hasBody && end <= limit && end > bodyStart && text[end - 1] == '}') end - 1 else end
+        val mode = aspect?.let(::aspectMode)
+        val needsAdviceImpl = impl?.traitName in ADVICE_TRAITS
+        val scanned = if (hasBody && (aspect != null || needsAdviceImpl)) {
+            scanImplMethods(text, bodyStart + 1, interiorEnd, mode)
+        } else {
+            ImplBodyScan()
+        }
+
+        val adviceLists = ArrayList<AdviceList>()
+        var proxiedMethods: List<ProxiedMethod> = emptyList()
+        var adviceImpl: AdviceImpl? = null
+        if (aspect != null && mode != null) {
+            val aspectList = adviceListFromAspect(text, aspect, mode)
+            aspectList?.let { adviceLists += it }
+            adviceLists += scanned.adviseLists
+            val baseMentions = aspectList?.mentions.orEmpty()
+            proxiedMethods = scanned.methods.map { method ->
+                ProxiedMethod(
+                    methodName = method.name,
+                    nameOffset = method.nameOffset,
+                    mode = mode,
+                    adviceTypeNames = (baseMentions + method.adviseLists.flatMap { it.mentions })
+                        .map { it.typeName }
+                        .distinct(),
+                )
+            }
+        } else if (needsAdviceImpl && impl != null) {
+            adviceImpl = AdviceImpl(
+                typeName = impl.typeName,
+                traitName = impl.traitName,
+                declarationOffset = typeNameOffset,
+                methodOffsets = scanned.methods.associate { it.name to it.nameOffset },
+            )
+        }
+        return ParsedImpl(impl, end, adviceLists, adviceImpl, proxiedMethods)
+    }
+
+    private fun aspectMode(attribute: Attribute): AspectMode {
+        val mode = attributeArguments(attribute.args)
+            .firstOrNull { it.first == "mode" }
+            ?.second
+            ?.let(::stringLiteral)
+        return if (mode == "simple") AspectMode.SIMPLE else AspectMode.TYPED
+    }
+
+    /** 解析 `#[aspect(advice = [Type, ...])]` 列表，保留每个类型的源码区间供跳转与补全使用。 */
+    private fun adviceListFromAspect(text: String, attribute: Attribute, mode: AspectMode): AdviceList? {
+        if (attribute.argsStart < 0) return null
+        val args = attribute.args
+        for ((segStart, segEnd) in splitTopLevelRanges(args)) {
+            var s = segStart
+            while (s < segEnd && args[s].isWhitespace()) s++
+            val segment = args.substring(s, segEnd)
+            val equals = topLevelEquals(segment)
+            if (equals < 0) continue
+            if (segment.substring(0, equals).trim() != "advice") continue
+            var valueStart = s + equals + 1
+            while (valueStart < segEnd && args[valueStart].isWhitespace()) valueStart++
+            if (valueStart >= segEnd || args[valueStart] != '[') return null
+            var valueEnd = segEnd
+            while (valueEnd > valueStart && args[valueEnd - 1].isWhitespace()) valueEnd--
+            if (valueEnd - valueStart < 2 || args[valueEnd - 1] != ']') return null
+            return buildAdviceList(
+                text,
+                attribute.argsStart + valueStart + 1,
+                attribute.argsStart + valueEnd - 1,
+                mode,
+            )
+        }
+        return null
+    }
+
+    private fun adviseAttributeList(text: String, attribute: Attribute, mode: AspectMode): AdviceList? {
+        if (attribute.argsStart < 0) return null
+        return buildAdviceList(text, attribute.argsStart, attribute.argsStart + attribute.args.length, mode)
+    }
+
+    private fun buildAdviceList(text: String, start: Int, end: Int, mode: AspectMode): AdviceList {
+        val content = text.substring(start, end)
+        val mentions = ArrayList<AdviceMention>()
+        for ((relStart, relEnd) in splitTopLevelRanges(content)) {
+            var s = relStart
+            while (s < relEnd && content[s].isWhitespace()) s++
+            var e = relEnd
+            while (e > s && content[e - 1].isWhitespace()) e--
+            if (s >= e) continue
+            val typeName = shortTypeName(content.substring(s, e))
+            if (typeName.isEmpty()) continue
+            mentions += AdviceMention(typeName, start + s, start + e, mode)
+        }
+        return AdviceList(start, end, mode, mentions)
+    }
+
+    /** 扫描 impl 体内的顶层方法及其 `#[advise(...)]`；跳过注释、字符串、宏调用与已记录方法的方法体。 */
+    private fun scanImplMethods(
+        text: String,
+        start: Int,
+        end: Int,
+        mode: AspectMode?,
+    ): ImplBodyScan {
+        val methods = ArrayList<ImplMethod>()
+        val adviseLists = ArrayList<AdviceList>()
+        val pendingAdvise = ArrayList<AdviceList>()
+        var i = start
+        while (i < end) {
+            when {
+                text.startsWith("//", i) -> i = skipLineComment(text, i, end)
+                text.startsWith("/*", i) -> i = skipBlockComment(text, i, end)
+                isRawStringStart(text, i, end) -> i = rawStringEnd(text, i, end) ?: end
+                text[i] == '"' -> i = skipDoubleQuoted(text, i, end)
+                text[i] == '\'' -> i = skipCharOrLifetime(text, i, end).coerceAtLeast(i + 1)
+                text.startsWith("#![", i) -> {
+                    val close = findAttributeEnd(text, i, end)
+                    i = if (close < 0) i + 3 else close + 1
+                }
+
+                text.startsWith("#[", i) -> {
+                    val close = findAttributeEnd(text, i, end)
+                    if (close < 0) {
+                        i += 2
+                    } else {
+                        if (mode != null) {
+                            val attribute = parseAttribute(text, i, close)
+                            if (attribute.name == "advise") {
+                                adviseAttributeList(text, attribute, mode)?.let {
+                                    adviseLists += it
+                                    pendingAdvise += it
+                                }
+                            }
+                        }
+                        i = close + 1
+                    }
+                }
+
+                isIdentifierStart(text[i]) -> {
+                    val identEnd = identifierEnd(text, i, end)
+                    val word = text.substring(i, identEnd)
+                    val macroTree = macroTokenTreeStart(text, identEnd, end)
+                    when {
+                        word == "macro_rules" -> {
+                            val body = findBodyStart(text, identEnd, end)
+                            i = if (body >= 0 && text[body] == '{') skipBracedBlock(text, body, end) else identEnd
+                            pendingAdvise.clear()
+                        }
+
+                        macroTree >= 0 -> {
+                            i = skipDelimited(text, macroTree, end)
+                            pendingAdvise.clear()
+                        }
+
+                        word == "fn" -> {
+                            var nameStart = skipTriviaForward(text, identEnd, end)
+                            if (nameStart + 1 < end && text[nameStart] == 'r' && text[nameStart + 1] == '#') {
+                                nameStart += 2
+                            }
+                            if (nameStart < end && isIdentifierStart(text[nameStart])) {
+                                val nameEnd = identifierEnd(text, nameStart, end)
+                                methods += ImplMethod(
+                                    name = text.substring(nameStart, nameEnd),
+                                    nameOffset = nameStart,
+                                    adviseLists = pendingAdvise.toList(),
+                                )
+                                pendingAdvise.clear()
+                                val bodyStart = findMethodBodyStart(text, nameEnd, end)
+                                i = when {
+                                    bodyStart < 0 -> nameEnd
+                                    text[bodyStart] == '{' -> skipBracedBlock(text, bodyStart, end)
+                                    else -> bodyStart + 1
+                                }
+                            } else {
+                                i = identEnd
+                            }
+                        }
+
+                        else -> i = identEnd
+                    }
+                }
+
+                else -> i++
+            }
+        }
+        return ImplBodyScan(methods, adviseLists)
+    }
+
+    /** 方法签名结束后的方法体起点；跳过括号/方括号/尖括号内的 `;`，避免误判数组返回类型。 */
+    private fun findMethodBodyStart(text: String, start: Int, limit: Int): Int {
+        var i = start
+        var parenDepth = 0
+        var bracketDepth = 0
+        var angleDepth = 0
+        while (i < limit) {
+            when {
+                text.startsWith("//", i) -> i = skipLineComment(text, i, limit)
+                text.startsWith("/*", i) -> i = skipBlockComment(text, i, limit)
+                isRawStringStart(text, i, limit) -> i = rawStringEnd(text, i, limit) ?: limit
+                text[i] == '"' -> i = skipDoubleQuoted(text, i, limit)
+                text[i] == '\'' -> i = skipCharOrLifetime(text, i, limit).coerceAtLeast(i + 1)
+                text[i] == '(' -> {
+                    parenDepth++
+                    i++
+                }
+
+                text[i] == ')' -> {
+                    if (parenDepth > 0) parenDepth--
+                    i++
+                }
+
+                text[i] == '[' -> {
+                    bracketDepth++
+                    i++
+                }
+
+                text[i] == ']' -> {
+                    if (bracketDepth > 0) bracketDepth--
+                    i++
+                }
+
+                text[i] == '<' -> {
+                    angleDepth++
+                    i++
+                }
+
+                text[i] == '>' -> {
+                    if (angleDepth > 0) angleDepth--
+                    i++
+                }
+
+                (text[i] == '{' || text[i] == ';') &&
+                    parenDepth == 0 && bracketDepth == 0 && angleDepth == 0 -> return i
+
+                else -> i++
+            }
+        }
+        return -1
     }
 
     private fun site(
@@ -612,6 +928,16 @@ private fun resultInner(raw: String): String {
 private fun namedArgument(attribute: Attribute): String? =
     attributeArguments(attribute.args)
         .firstOrNull { it.first == "name" }
+        ?.second
+        ?.let(::stringLiteral)
+
+/** 组件名：`name = "..."` 优先，其次 `#[component("...")]` / `#[provider("...")]` 位置简写。 */
+private fun declaredName(attribute: Attribute, fallback: String): String =
+    namedArgument(attribute) ?: positionalStringArgument(attribute) ?: fallback
+
+private fun positionalStringArgument(attribute: Attribute): String? =
+    attributeArguments(attribute.args)
+        .firstOrNull { it.first == null }
         ?.second
         ?.let(::stringLiteral)
 
@@ -1032,6 +1358,18 @@ private fun findTopLevelWord(text: String, word: String): Int {
     }
     return -1
 }
+
+/** 入口快速剪枝：判断文本是否出现指定宏属性（含 `#[path::name]` 限定路径写法）。 */
+internal fun mentionsAttribute(text: String, name: String): Boolean =
+    ATTRIBUTE_MENTIONS[name]?.containsMatchIn(text) == true
+
+private val ATTRIBUTE_MENTIONS = listOf(
+    "component", "provider", "configuration", "inject", "injectable", "aspect", "advise",
+).associateWith { name ->
+    Regex("""#\[\s*(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*$name\b""")
+}
+
+private val ADVICE_TRAITS = setOf("Around", "SimpleAspect")
 
 private val CLEARING_KEYWORDS = setOf(
     "enum", "trait", "union", "mod", "use", "const", "static", "type", "let",

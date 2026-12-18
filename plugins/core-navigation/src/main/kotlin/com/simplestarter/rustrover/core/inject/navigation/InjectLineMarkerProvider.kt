@@ -14,18 +14,21 @@ import com.simplestarter.rustrover.core.inject.index.InjectionIndexService
 import com.simplestarter.rustrover.core.inject.model.ComponentRegistration
 import com.simplestarter.rustrover.core.inject.model.ConditionSpec
 import com.simplestarter.rustrover.core.inject.model.InjectionSite
+import com.simplestarter.rustrover.core.inject.model.ProxiedMethod
 import com.simplestarter.rustrover.core.inject.model.RegistrationKind
 import com.simplestarter.rustrover.core.inject.model.RustInjectionModel
+import com.simplestarter.rustrover.core.inject.model.mentionsAttribute
 import com.simplestarter.rustrover.core.inject.resolve.InjectKind
 import com.simplestarter.rustrover.core.inject.resolve.InjectionResolver
 import com.simplestarter.rustrover.core.navigation.NavigationTarget
 import java.awt.event.MouseEvent
 
 /**
- * 注入的双向 gutter 图标。
+ * 注入与 advice 的 gutter 图标。
  *
  * - `#[inject]` 字段 / provider 参数：橙色插头，点击跳转到提供该组件的声明；
- * - `#[component]` / `#[provider]` / `#[configuration]` 声明：蓝色反向插头，点击列出注入该组件的站点。
+ * - `#[component]` / `#[provider]` / `#[configuration]` 声明：蓝色反向插头，点击列出注入该组件的站点；
+ * - `#[aspect]` impl 内被代理方法：紫色箭头，点击跳到生效的 advice 实现。
  */
 class InjectLineMarkerProvider : LineMarkerProvider {
 
@@ -42,11 +45,12 @@ class InjectLineMarkerProvider : LineMarkerProvider {
         if (DumbService.isDumb(project)) return
 
         val text = file.text
-        val hasInjectUsage = text.contains("#[inject")
-        val hasRegistration = REGISTRATION_ATTRIBUTES.any { text.contains(it) }
-        if (!hasInjectUsage && !hasRegistration) return
+        val hasInjectUsage = mentionsAttribute(text, "inject")
+        val hasRegistration = REGISTRATION_ATTRIBUTES.any { mentionsAttribute(text, it) }
+        val hasAspectUsage = mentionsAttribute(text, "aspect")
+        if (!hasInjectUsage && !hasRegistration && !hasAspectUsage) return
         val source = RustInjectionModel.parse(text)
-        if (source.sites.isEmpty() && source.registrations.isEmpty()) return
+        if (source.sites.isEmpty() && source.registrations.isEmpty() && source.proxiedMethods.isEmpty()) return
 
         val snapshot = project.service<InjectionIndexService>().snapshot()
         if (snapshot.registrations.isEmpty()) return
@@ -55,7 +59,12 @@ class InjectLineMarkerProvider : LineMarkerProvider {
         for (site in source.sites) {
             val kind = InjectionResolver.kindOf(site)
             if (kind == InjectKind.Unsupported) continue
-            val registrations = InjectionResolver.resolve(kind, snapshot.registrations, snapshot.traitImpls)
+            val registrations = InjectionResolver.resolve(
+                kind,
+                snapshot.registrations,
+                snapshot.traitImpls,
+                snapshot.aspectTypes,
+            )
             if (registrations.isEmpty()) continue
             val anchor = anchors[site.nameOffset] ?: continue
             val targets = navigationTargets(project, registrations, snapshot)
@@ -73,6 +82,13 @@ class InjectLineMarkerProvider : LineMarkerProvider {
             val targets = injectionNavigationTargets(project, occurrences)
             if (targets.isEmpty()) continue
             result += reverseMarker(anchor, registration, occurrences, targets)
+        }
+
+        for (method in source.proxiedMethods) {
+            val anchor = anchors[method.nameOffset] ?: continue
+            val targets = adviceNavigationTargets(project, method, snapshot)
+            if (targets.isEmpty()) continue
+            result += adviceMarker(anchor, method, targets)
         }
     }
 
@@ -134,6 +150,30 @@ class InjectLineMarkerProvider : LineMarkerProvider {
         )
     }
 
+    private fun adviceMarker(
+        anchor: PsiElement,
+        method: ProxiedMethod,
+        targets: List<NavigationTarget>,
+    ): LineMarkerInfo<PsiElement> {
+        val tooltip = if (targets.size == 1) {
+            "Advice 实现：${targets[0].name}"
+        } else {
+            "Advice 实现（${targets.size}）：" +
+                targets.take(4).joinToString(", ") { it.name } +
+                if (targets.size > 4) ", …" else ""
+        }
+        val range = TextRange(method.nameOffset, method.nameOffset + method.methodName.length)
+        return LineMarkerInfo(
+            anchor,
+            range,
+            ADVICE_ICON,
+            { _: PsiElement -> tooltip },
+            { event: MouseEvent, _: PsiElement -> navigate(targets, "Advice 实现", event) },
+            GutterIconRenderer.Alignment.LEFT,
+            { "Advice 实现" },
+        )
+    }
+
     private fun navigate(targets: List<NavigationTarget>, title: String, event: MouseEvent?) {
         if (targets.isEmpty()) return
         if (targets.size == 1) {
@@ -181,6 +221,9 @@ class InjectLineMarkerProvider : LineMarkerProvider {
         private val ICON = IconLoader.getIcon("/icons/simpleStarterInject.svg", InjectLineMarkerProvider::class.java)
         private val REVERSE_ICON =
             IconLoader.getIcon("/icons/simpleStarterInjectReverse.svg", InjectLineMarkerProvider::class.java)
-        private val REGISTRATION_ATTRIBUTES = listOf("#[component", "#[provider", "#[configuration")
+        private val ADVICE_ICON =
+            IconLoader.getIcon("/icons/simpleStarterAdvice.svg", InjectLineMarkerProvider::class.java)
+        // 属性名而非 `#[component` 字面量，兼容限定路径属性
+        private val REGISTRATION_ATTRIBUTES = listOf("component", "provider", "configuration")
     }
 }

@@ -15,6 +15,7 @@ import com.intellij.psi.PsiElementVisitor
 import com.intellij.psi.PsiFile
 import com.simplestarter.rustrover.core.inject.index.InjectionIndexService
 import com.simplestarter.rustrover.core.inject.model.RustInjectionModel
+import com.simplestarter.rustrover.core.inject.model.mentionsAttribute
 import com.simplestarter.rustrover.core.inject.resolve.InjectKind
 import com.simplestarter.rustrover.core.inject.resolve.InjectNameCandidates
 import com.simplestarter.rustrover.core.inject.resolve.InjectionResolver
@@ -35,7 +36,7 @@ class InjectNameInspection : LocalInspectionTool() {
         if (file.virtualFile?.extension != "rs") return
         if (DumbService.isDumb(file.project)) return
         val text = file.text
-        if (!text.contains("#[inject")) return
+        if (!mentionsAttribute(text, "inject")) return
         val sites = RustInjectionModel.parse(text).sites
         if (sites.none { it.requestedName != null && it.nameStart >= 0 }) return
 
@@ -46,7 +47,12 @@ class InjectNameInspection : LocalInspectionTool() {
             val kind = InjectionResolver.kindOf(site)
             if (kind is InjectKind.AllOfTrait || kind == InjectKind.Unsupported) continue
 
-            val candidates = InjectNameCandidates.forKind(kind, snapshot.registrations, snapshot.traitImpls)
+            val candidates = InjectNameCandidates.forKind(
+                kind,
+                snapshot.registrations,
+                snapshot.traitImpls,
+                snapshot.aspectTypes,
+            )
             if (candidates.any { it.name == requested }) continue
 
             val leaf = file.findElementAt(site.nameStart) ?: continue

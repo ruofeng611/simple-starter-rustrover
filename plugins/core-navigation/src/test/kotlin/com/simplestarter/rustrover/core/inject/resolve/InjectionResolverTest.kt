@@ -203,4 +203,22 @@ class InjectionResolverTest {
         val withPrimary = InjectionResolver.resolve(kind, listOf(plain, primaryConditional), emptyMap())
         assertEquals(listOf("primaryCache", "Cache"), withPrimary.map { it.name })
     }
+
+    @Test
+    fun `aspect-proxied component resolves for trait injection but not concrete injection`() {
+        val registrations = listOf(component("GreetingServiceImpl"))
+        val traitImpls = mapOf("GreetingServiceImpl" to setOf("GreetingService"))
+        val aspectTypes = setOf("GreetingServiceImpl")
+
+        val traitKind = InjectionResolver.kindOf(site("Arc<dyn GreetingService>"))
+        assertEquals(
+            listOf("GreetingServiceImpl"),
+            InjectionResolver.resolve(traitKind, registrations, traitImpls, aspectTypes).map { it.name },
+        )
+
+        val concreteKind = InjectionResolver.kindOf(site("Arc<GreetingServiceImpl>"))
+        assertTrue(
+            InjectionResolver.resolve(concreteKind, registrations, traitImpls, aspectTypes).isEmpty(),
+        )
+    }
 }

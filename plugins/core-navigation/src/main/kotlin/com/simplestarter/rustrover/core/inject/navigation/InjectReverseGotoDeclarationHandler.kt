@@ -7,6 +7,7 @@ import com.intellij.openapi.project.DumbService
 import com.intellij.psi.PsiElement
 import com.simplestarter.rustrover.core.inject.index.InjectionIndexService
 import com.simplestarter.rustrover.core.inject.model.RustInjectionModel
+import com.simplestarter.rustrover.core.inject.model.mentionsAttribute
 
 /**
  * 光标停在 `#[component]` / `#[provider]` / `#[configuration]` 声明名上时，
@@ -27,7 +28,7 @@ class InjectReverseGotoDeclarationHandler : GotoDeclarationHandler {
         if (DumbService.isDumb(project)) return null
 
         val text = editor.document.text
-        if (REGISTRATION_ATTRIBUTES.none { text.contains(it) }) return null
+        if (REGISTRATION_ATTRIBUTES.none { mentionsAttribute(text, it) }) return null
         val registration = RustInjectionModel.parse(text).registrations.firstOrNull { registration ->
             offset in registration.declarationOffset until (registration.declarationOffset + registration.typeName.length)
         } ?: return null
@@ -40,6 +41,7 @@ class InjectReverseGotoDeclarationHandler : GotoDeclarationHandler {
     }
 
     private companion object {
-        private val REGISTRATION_ATTRIBUTES = listOf("#[component", "#[provider", "#[configuration")
+        // 属性名而非 `#[component` 字面量，兼容限定路径属性
+        private val REGISTRATION_ATTRIBUTES = listOf("component", "provider", "configuration")
     }
 }

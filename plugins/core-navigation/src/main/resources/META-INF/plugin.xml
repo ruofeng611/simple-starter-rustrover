@@ -26,7 +26,7 @@
         <!-- application*.toml 中按表头补全配置结构体字段名 -->
         <completion.contributor language="any"
                                 implementationClass="com.simplestarter.rustrover.core.config.completion.ConfigKeyCompletionContributor"/>
-        <!-- #[inject] 字段 / provider 参数行首的注入图标，点击跳转到提供组件 -->
+        <!-- #[inject] 字段 / provider 参数、注册名、#[aspect] 被代理方法行首的 gutter 图标与点击跳转 -->
         <codeInsight.lineMarkerProvider language="Rust"
                                         implementationClass="com.simplestarter.rustrover.core.inject.navigation.InjectLineMarkerProvider"/>
         <!-- 光标停在 #[inject] 属性或注入字段/参数名上时跳转到提供组件 -->
@@ -36,6 +36,11 @@
         <!-- #[inject("…")] / #[inject(name = "…")] 字符串内补全可注入的组件名 -->
         <completion.contributor language="Rust"
                                 implementationClass="com.simplestarter.rustrover.core.inject.completion.InjectNameCompletionContributor"/>
+        <!-- 光标停在 #[aspect(advice = [...])] / #[advise(...)] 的 advice 类型上时跳转到组件声明 -->
+        <gotoDeclarationHandler implementation="com.simplestarter.rustrover.core.inject.navigation.AdviceGotoDeclarationHandler"/>
+        <!-- #[aspect(advice = [...])] / #[advise(...)] 列表内按切面模式补全 advice 组件类型 -->
+        <completion.contributor language="Rust"
+                                implementationClass="com.simplestarter.rustrover.core.inject.completion.AdviceNameCompletionContributor"/>
         <!-- #[inject(name = "…")] 中按名解析不到的组件名给出警告并可快速修复 -->
         <localInspection language="Rust"
                          shortName="SimpleStarterInjectName"

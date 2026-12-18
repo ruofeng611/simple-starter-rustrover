@@ -23,9 +23,9 @@
 | `config.index` | 平台文件索引 `ApplicationTomlIndex`、查询入口 `ConfigKeyIndex`、配置结构体快照 `ConfigStructIndexService` |
 | `config.navigation` / `config.completion` | 配置跳转与补全扩展点 |
 | `config.icon` | 命中项目时 `application*.toml` 的文件图标提供器（`SimpleStarterTomlIconProvider`） |
-| `inject.model` | 注入相关源码模型：注册项、trait 实现、注入站点 |
+| `inject.model` | 注入相关源码模型：注册项、trait 实现、注入站点、AOP advice 列表、被代理方法与 advice 实现方法位置 |
 | `inject.index` | 组件与注入站点快照 `InjectionIndexService` |
-| `inject.resolve` | 注入目标解析、反向聚合、按名候选 |
+| `inject.resolve` | 注入目标解析、反向聚合、按名候选、advice 解析/补全候选与实现方法目标 |
 | `inject.navigation` / `inject.completion` / `inject.inspection` | 注入跳转、图标、补全、检查扩展点 |
 | `facet` | Cargo.toml 依赖探测 |
 | `startup` / `action` / `navigation` | 启动回执、Tools 动作、统一跳转目标 |
@@ -51,6 +51,7 @@ flowchart LR
         N3["注入跳转 / gutter 图标"]
         N4["注入名补全 / 检查"]
         N5["启动探测 / Tools 通知"]
+        N6["advice 跳转 / 补全 / 被代理方法图标"]
     end
 
     FI --> N1
@@ -59,6 +60,7 @@ flowchart LR
     SS --> N3
     SS --> N4
     C --> N5
+    SS --> N6
 ```
 
 ## 3. 索引构建时机
@@ -133,8 +135,8 @@ stateDiagram-v2
 
 `InjectionIndexService` 的差异：
 
-- 读取文件前先做关键词粗筛（`component` / `provider` / `injectable` / `configuration`）；
-- `RustInjectionModel.parse` 一次产出注册项、`#[injectable]` 的 trait 实现映射、注入站点；
+- 读取文件前先做关键词粗筛（`component` / `provider` / `injectable` / `configuration` / `aspect` / `advise` / `Around` / `SimpleAspect`）；
+- `RustInjectionModel.parse` 一次产出注册项、`#[injectable]` 与 `#[aspect]` 的 trait 实现映射、被 `#[aspect]` 代理的类型集合、注入站点、`#[aspect(advice = [...])]` / `#[advise(...)]` 的 advice 类型列表（类型区间与模式）、被代理方法及其生效 advice 类型，以及 `impl Around / impl SimpleAspect` 的声明与实现方法偏移；
 - 反向关系 `reverseSites` 是 `Snapshot` 的 `by lazy` 字段：只有第一次反向查询（反向图标或反向 `Ctrl+B`）时才构建，构建一次后随快照复用。
 
 ### 3.3 启动期预热
@@ -188,8 +190,11 @@ sequenceDiagram
 | 注入正向跳转 | `gotoDeclarationHandler` | 光标处 `Ctrl+B` / `Ctrl+Click` | `getGotoDeclarationTargets(...)` | 解析注入形态并跳到提供者声明 | `InjectionIndexService` |
 | 注入反向跳转 | `gotoDeclarationHandler` | 光标处 `Ctrl+B` / `Ctrl+Click` | `getGotoDeclarationTargets(...)` | 列出注入当前注册项的全部站点 | `InjectionIndexService`（反向映射） |
 | 注入 gutter 图标 | `codeInsight.lineMarkerProvider` | 守护分析（文件打开、编辑后重新高亮） | `collectSlowLineMarkers(...)` | 为注入点与注册名绘制双向图标、tooltip 与跳转 | `InjectionIndexService`（正向 + 反向） |
+| AOP advice gutter 图标 | `codeInsight.lineMarkerProvider` | 守护分析（文件打开、编辑后重新高亮） | `collectSlowLineMarkers(...)` | 为被代理方法绘制紫色图标、tooltip 与 advice 实现跳转 | `InjectionIndexService`（advice 实现位置） |
 | 注入名补全 | `completion.contributor` | `Ctrl+Space` / 自动弹出 | `CompletionProvider.addCompletions(...)` | 按 trait 或具体类型列出可注入组件名 | `InjectionIndexService` |
 | 注入名检查 | `localInspection` | 守护分析 / 批量检查 | `buildVisitor(...)` → `visitFile(PsiFile)` | 标记解析不到的名字并提供改名快速修复 | `InjectionIndexService` |
+| AOP advice 跳转 | `gotoDeclarationHandler` | 光标处 `Ctrl+B` / `Ctrl+Click` | `getGotoDeclarationTargets(...)` | 解析 advice 类型并跳到对应组件声明 | `InjectionIndexService` |
+| AOP advice 补全 | `completion.contributor` | `Ctrl+Space` / 自动弹出 | `CompletionProvider.addCompletions(...)` | 按切面 `mode` 列出实现 `Around` / `SimpleAspect` 的注册类型 | `InjectionIndexService` |
 | Tools 菜单 | `<actions>` | 菜单构建 / 点击 | `update` / `actionPerformed` | 控制动作可用性并触发探测通知 | 无索引 |
 
 几个平台细节：
@@ -242,12 +247,12 @@ sequenceDiagram
 
     Note over L: 守护分析 collectSlowLineMarkers
     L->>I: snapshot()
-    I-->>L: registrations / traitImpls / sites
+    I-->>L: registrations / traitImpls / sites / adviceImpls
     L->>R: kindOf + resolve（正向）
-    L->>I: injectionSitesAt（反向）
+    L->>I: injectionSitesAt（反向） / adviceImplsFor
     R-->>L: 注册项
-    I-->>L: 注入站点
-    L-->>U: 橙色正向图标 / 蓝色反向图标 + tooltip
+    I-->>L: 注入站点 / advice 实现位置
+    L-->>U: 橙色正向图标 / 蓝色反向图标 / 紫色 advice 图标 + tooltip
 
     U->>G: Ctrl+B 或点击图标
     G->>I: snapshot()
@@ -256,7 +261,7 @@ sequenceDiagram
     G-->>U: 单个直接跳转，多个弹出候选列表
 ```
 
-正向图标锚在注入字段或参数名上，反向图标锚在注册名上；文件内元素的起始偏移被收集为 `offset → PsiElement` 映射，优先选择叶子元素作为锚点。图标本身只携带 tooltip 与点击回调，跳转目标由 `NavigationTarget`（伪 PSI）提供可读名称与偏移。
+正向图标锚在注入字段或参数名上，反向图标锚在注册名上，advice 图标锚在 `#[aspect]` impl 内被代理方法的名称上；文件内元素的起始偏移被收集为 `offset → PsiElement` 映射，优先选择叶子元素作为锚点。图标本身只携带 tooltip 与点击回调，跳转目标由 `NavigationTarget`（伪 PSI）提供可读名称与偏移。
 
 ### 4.3 补全与检查时序
 
@@ -280,6 +285,8 @@ sequenceDiagram
     D->>R: InjectNameCandidates.forKind
     D-->>U: 未命中名字的警告 + 快速修复
 ```
+
+advice 跳转与补全使用编辑器当前文本解析出的 `AdviceList` 区间定位光标：跳转在 `Snapshot.registrations` 中按类型名匹配目标，补全再用 `Snapshot.adviceTraitImpls` 按切面 `mode` 过滤候选；方法级 `#[advise]` 在解析 `#[aspect]` 修饰的 `impl` 时一并扫描。被代理方法图标按方法生效的 advice 类型查询 `Snapshot.adviceImplsFor(typeName, trait)`，再按切面模式取 `Around::around` 或 `SimpleAspect::before/after` 的偏移生成目标；未解析到实现方法时退回 `impl` 声明的类型名偏移。
 
 ## 5. 核心算法
 
@@ -313,6 +320,8 @@ sequenceDiagram
 - `Unknown` 不参与退位判断；
 - 具体类型注入若存在同类型的 `Unknown` 注册项，返回全部候选并按「primary 优先、类型同名优先」排序，而不是强行选一个。
 
+`#[aspect]` 代理的组件在运行期以代理类型登记，`Arc<T>` 具体类型注入不可用，因此 `Concrete` 形态会排除被代理类型；`Arc<dyn Trait>` 与 `Vec<Arc<dyn Trait>>` 通过 trait 实现映射仍可解析到原注册项。
+
 ### 5.4 反向聚合：`reverseInjectionUses`
 
 反向关系不单独解析，而是复用正向结果：
@@ -322,6 +331,15 @@ sequenceDiagram
 3. 把站点登记到其每个解析目标的身份键（`IdentityHashMap`，避免同名同偏移的声明互相覆盖）下。
 
 因此「正向跳到谁」与「反向列出谁注入我」天然一致。快照中的 `reverseSites` 惰性构建；`injectionSitesAt(file, declarationOffset, typeName)` 先用文件 + 声明偏移 + 类型名找到注册项，再取反向站点列表。
+
+### 5.5 AOP advice 解析：`RustInjectionModel` / `AdviceResolver`
+
+- `#[aspect]` 的 `mode` 取字符串参数，缺省为 `typed`，`"simple"` 为轻量切面；`advice = [Type, ...]` 按顶层逗号切分类型项，保留每项在源码中的区间，供光标命中和补全前缀计算使用。
+- 方法级 `#[advise(Type, ...)]` 只在 `#[aspect]` 修饰的 `impl` 体内扫描，跳过注释、字符串与宏调用 token tree；方法级 advice 的 `mode` 继承所在 `#[aspect]`。扫描记录 impl 顶层方法名与偏移，跳过方法体（含嵌套 `fn` 与宏体），避免把方法内部声明误认为被代理方法。
+- `ProxiedMethod` 保存方法名、名称偏移、切面模式以及合并 impl 级与 `#[advise]` 后的生效 advice 类型；`AdviceImpl` 保存 `impl Around / impl SimpleAspect` 的类型名、trait 名、类型名偏移与实现方法偏移，索引按 `(typeName, traitName)` 分组供方法图标查询。
+- advice 实现目标只保留存在组件注册的 advice 类型，`Around` 取 `around`，`SimpleAspect` 取 `before` 后 `after`，同文件同偏移去重；没有可定位方法时退回 `impl` 声明的类型名。
+- 跳转按 advice 类型名匹配 `ComponentRegistration.typeName`（框架同样按具体类型 `get_component_by_type` 解析，与组件名无关），同类型多个注册项全部列出。
+- 补全候选只取已在源码中注册的类型：`typed` 要求存在 `impl Around for Type`，`simple` 要求存在 `impl SimpleAspect for Type`；候选按类型名去重并排序。`impl Around / SimpleAspect` 单独记录，不混入 `#[injectable]` 的 trait 实现映射。
 
 ## 6. 线程、锁与失效
 
@@ -334,11 +352,13 @@ sequenceDiagram
 
 ## 7. 边界与取舍
 
-- 宏展开后生成的声明不在源码文本中，插件无法索引；只识别源码里直接书写的宏。
+- 宏展开后生成的声明不在源码文本中，插件无法索引；只识别源码里直接书写的宏。`DefinitionTransformer` 在运行期新增、替换或移除的定义同样不可见。
+- `#[aspect]` 代理的组件只支持按 trait 解析，具体类型注入不提供目标。
+- advice 跳转按具体类型匹配源码中可扫描到的注册项；宏展开或扫描范围外提供的 advice 类型无目标。补全只列源码中可见的 `impl Around / impl SimpleAspect`，且按类型名去重。被代理方法图标只定位源码中可见的 advice 实现方法，未覆写的方法退回 `impl` 声明。
 - 扫描范围是项目内容根 + `cargo metadata` 解析出的 simple-starter 依赖源码（本地 `path`、crates.io、git）。metadata 只在 Cargo.lock 存在时以 `--offline --locked` 执行，不联网也不改写锁文件；metadata 失败时按 Cargo.lock 记录的包名与版本在 `CARGO_HOME/registry/src` 下定位已下载源码。crates.io 源码未下载、没有锁文件、cargo 不可用或离线解析失败时退回本地 path 扫描，此时框架内部声明不参与索引，跨 crate 导航、内建配置补全与注入名检查会缺少目标或产生误报。
 - 文件图标依赖启动探测写下的缓存：项目打开瞬间先显示默认 TOML 图标，探测完成后重绘项目树与标签；会话中新增依赖需重新探测或重开项目。
 - 注入只支持 `Arc<T>` / `Arc<dyn T>` / `Vec<Arc<dyn T>>`，`Option<Arc<T>>`、引用、其他包装类型视为不支持。
-- provider 的注册类型取返回值 `Result<T, _>` 的内层 `T`；其他返回包装不做拆解。
+- provider 的注册类型取返回值 `Result<T, _>` 的内层 `T`，直接返回 `T` 时取 `T` 本身；其他返回包装不做拆解。
 - TOML 补全不处理 serde 重命名与动态 map 键，只补字段名。
 - 条件静态近似仅覆盖 `on_missing_type` / `on_missing_trait`；其余条件按未知处理，以候选列表代替单一跳转。
 
@@ -356,10 +376,11 @@ sequenceDiagram
 | `RustConfigStructsTest` / `RustConfigBindingsTest` | 结构体、字段、类型形状、调用点前缀绑定 |
 | `RustConfigPathAtCaretTest` | 属性参数、配置 API、方法/函数参数位置识别 |
 | `ConfigCompletionFieldsTest` / `TomlCompletionContextTest` | 表路径字段合并、补全上下文判定 |
-| `RustInjectionModelTest` | 组件/提供者/配置注册、trait 实现、注入站点与条件解析 |
-| `InjectionResolverTest` | 各种注入形态、primary、条件退位、未知条件候选 |
-| `InjectionReverseTest` | 正向结果到反向站点的聚合 |
-| `InjectNameCandidatesTest` | 按名候选的过滤与排序 |
+| `RustInjectionModelTest` | 组件/提供者/配置注册、位置简写/限定路径属性、trait 实现与 `#[aspect]` 代理、同步直接返回的 provider、注入站点与条件解析、advice 列表/空区间/`Around` 与 `SimpleAspect` 实现及方法偏移、被代理方法生效 advice 与嵌套函数跳过 |
+| `InjectionResolverTest` | 各种注入形态、primary、条件退位、未知条件候选、AOP 代理具体类型排除 |
+| `InjectionReverseTest` | 正向结果到反向站点的聚合、AOP 代理站点过滤 |
+| `InjectNameCandidatesTest` | 按名候选的过滤与排序、AOP 代理具体类型排除 |
+| `AdviceResolverTest` | 按切面模式筛选 advice 候选、类型去重排序、按具体类型解析 advice、按 trait 取实现方法偏移与顺序 |
 
 ```bash
 ./gradlew :plugins:core-navigation:test

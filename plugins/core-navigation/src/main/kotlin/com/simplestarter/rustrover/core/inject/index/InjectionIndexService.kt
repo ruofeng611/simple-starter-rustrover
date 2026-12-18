@@ -11,6 +11,7 @@ import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.VirtualFileManager
 import com.simplestarter.rustrover.core.config.cargo.CargoDependencySources
 import com.simplestarter.rustrover.core.config.cargo.CargoPathDependencies
+import com.simplestarter.rustrover.core.inject.model.AdviceImpl
 import com.simplestarter.rustrover.core.inject.model.ComponentRegistration
 import com.simplestarter.rustrover.core.inject.model.InjectionSite
 import com.simplestarter.rustrover.core.inject.model.RustInjectionModel
@@ -35,9 +36,17 @@ class InjectionIndexService(private val project: Project) {
     /** 一条注入站点的定位信息：所在文件与解析出的站点模型。 */
     class SiteOccurrence(val file: VirtualFile, val site: InjectionSite)
 
+    /** 一个 advice trait 实现的定位信息：所在文件与实现方法偏移。 */
+    class AdviceImplOccurrence(val file: VirtualFile, val adviceImpl: AdviceImpl)
+
     class Snapshot internal constructor(
         val registrations: List<ComponentRegistration>,
         val traitImpls: Map<String, Set<String>>,
+        /** `impl Around / impl SimpleAspect` 映射，用于按切面模式筛选 advice 补全候选。 */
+        val adviceTraitImpls: Map<String, Set<String>>,
+        private val adviceImplOccurrences: List<AdviceImplOccurrence>,
+        /** 带 `#[aspect]` 代理的类型集合；具体类型注入在运行期不可用。 */
+        val aspectTypes: Set<String>,
         private val files: IdentityHashMap<ComponentRegistration, VirtualFile>,
         private val siteOccurrences: List<SiteOccurrence>,
         /** 实际参与扫描的外部依赖根（cargo 依赖源码），用于启动日志核对扫描范围。 */
@@ -48,6 +57,14 @@ class InjectionIndexService(private val project: Project) {
         val sites: Int get() = siteOccurrences.size
 
         fun fileOf(registration: ComponentRegistration): VirtualFile? = files[registration]
+
+        /** 返回指定类型与 advice trait 的源码实现位置。 */
+        fun adviceImplsFor(typeName: String, traitName: String): List<AdviceImplOccurrence> =
+            adviceImplsByTypeAndTrait[typeName to traitName] ?: emptyList()
+
+        private val adviceImplsByTypeAndTrait: Map<Pair<String, String>, List<AdviceImplOccurrence>> by lazy {
+            adviceImplOccurrences.groupBy { it.adviceImpl.typeName to it.adviceImpl.traitName }
+        }
 
         /** 声明处文件、偏移与类型名定位注册项，返回注入该注册项的全部站点。 */
         fun injectionSitesAt(file: VirtualFile, declarationOffset: Int, typeName: String): List<SiteOccurrence> {
@@ -70,6 +87,7 @@ class InjectionIndexService(private val project: Project) {
                 siteOccurrences.map { InjectionUse(it, it.site) },
                 registrations,
                 traitImpls,
+                aspectTypes,
             )
         }
     }
@@ -115,6 +133,9 @@ class InjectionIndexService(private val project: Project) {
         val registrations = ArrayList<ComponentRegistration>()
         val files = IdentityHashMap<ComponentRegistration, VirtualFile>()
         val traitImpls = HashMap<String, MutableSet<String>>()
+        val adviceTraitImpls = HashMap<String, MutableSet<String>>()
+        val adviceImplOccurrences = ArrayList<AdviceImplOccurrence>()
+        val aspectTypes = HashSet<String>()
         val siteOccurrences = ArrayList<SiteOccurrence>()
         val projectFileIndex = ProjectFileIndex.getInstance(project)
 
@@ -132,7 +153,9 @@ class InjectionIndexService(private val project: Project) {
                 return
             }
             if (!text.contains("component") && !text.contains("provider") &&
-                !text.contains("injectable") && !text.contains("configuration")
+                !text.contains("injectable") && !text.contains("configuration") &&
+                !text.contains("aspect") && !text.contains("advise") &&
+                !text.contains("Around") && !text.contains("SimpleAspect")
             ) {
                 return
             }
@@ -144,6 +167,11 @@ class InjectionIndexService(private val project: Project) {
             for (impl in source.traitImpls) {
                 traitImpls.getOrPut(impl.typeName) { HashSet() } += impl.traitName
             }
+            for (impl in source.adviceImpls) {
+                adviceTraitImpls.getOrPut(impl.typeName) { HashSet() } += impl.traitName
+                adviceImplOccurrences += AdviceImplOccurrence(file, impl)
+            }
+            aspectTypes += source.aspectTypes
             for (site in source.sites) {
                 siteOccurrences += SiteOccurrence(file, site)
             }
@@ -210,12 +238,15 @@ class InjectionIndexService(private val project: Project) {
 
         return ScanResult(
             Snapshot(
-                registrations,
-                traitImpls,
-                files,
-                siteOccurrences,
-                scannedExternalRoots,
-                seenFiles.size,
+                registrations = registrations,
+                traitImpls = traitImpls,
+                adviceTraitImpls = adviceTraitImpls,
+                adviceImplOccurrences = adviceImplOccurrences,
+                aspectTypes = aspectTypes,
+                files = files,
+                siteOccurrences = siteOccurrences,
+                scannedRoots = scannedExternalRoots,
+                scannedFiles = seenFiles.size,
             ),
             dependencySnapshot.version,
         )

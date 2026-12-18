@@ -12,6 +12,7 @@ import com.intellij.patterns.PlatformPatterns
 import com.intellij.util.ProcessingContext
 import com.simplestarter.rustrover.core.inject.index.InjectionIndexService
 import com.simplestarter.rustrover.core.inject.model.RustInjectionModel
+import com.simplestarter.rustrover.core.inject.model.mentionsAttribute
 import com.simplestarter.rustrover.core.inject.resolve.InjectKind
 import com.simplestarter.rustrover.core.inject.resolve.InjectNameCandidates
 import com.simplestarter.rustrover.core.inject.resolve.InjectionResolver
@@ -38,7 +39,7 @@ class InjectNameCompletionContributor : CompletionContributor() {
                     val project = parameters.position.project
                     if (DumbService.isDumb(project)) return
                     val text = parameters.editor.document.text
-                    if (!text.contains("#[inject")) return
+                    if (!mentionsAttribute(text, "inject")) return
 
                     val offset = parameters.offset
                     val site = RustInjectionModel.parse(text).sites.firstOrNull {
@@ -52,6 +53,7 @@ class InjectNameCompletionContributor : CompletionContributor() {
                         kind,
                         snapshot.registrations,
                         snapshot.traitImpls,
+                        snapshot.aspectTypes,
                     )
                     if (candidates.isEmpty()) return
 
