@@ -75,4 +75,39 @@ class TomlCompletionContextTest {
         assertEquals(listOf("app"), context.tablePath)
         assertTrue(context.existingKeys.isEmpty())
     }
+
+    @Test
+    fun `nested table does not inherit parent existing keys`() {
+        val document = "[web]\nport = 1\n\n[web.security]\nto"
+        val context = TomlCompletionContexts.find(document, document.length)!!
+        assertEquals(listOf("web", "security"), context.tablePath)
+        assertTrue(context.existingKeys.isEmpty())
+    }
+
+    @Test
+    fun `duplicate array table blocks have independent existing keys`() {
+        val document = "[[cron.jobs.task]]\nevery = \"1s\"\n\n[[cron.jobs.task]]\nal"
+        val context = TomlCompletionContexts.find(document, document.length)!!
+        assertEquals(listOf("cron", "jobs", "task"), context.tablePath)
+        assertTrue(context.existingKeys.isEmpty())
+    }
+
+    @Test
+    fun `continuation lines of multiline values reject key completion`() {
+        val multilineString = "[web]\nnote = \"\"\"\npo"
+        assertNull(TomlCompletionContexts.find(multilineString, multilineString.length))
+        val multilineArray = "[web]\nlist = [\npo"
+        assertNull(TomlCompletionContexts.find(multilineArray, multilineArray.length))
+        val inlineTable = "[web]\ntable = {\npo"
+        assertNull(TomlCompletionContexts.find(inlineTable, inlineTable.length))
+    }
+
+    @Test
+    fun `crlf offsets map to normalized table context and existing keys`() {
+        val document = "[web]\r\nport = 1\r\npo"
+        val context = TomlCompletionContexts.find(document, document.length)!!
+        assertEquals(listOf("web"), context.tablePath)
+        assertEquals("po", context.typedPrefix)
+        assertEquals(setOf("port"), context.existingKeys)
+    }
 }

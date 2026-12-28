@@ -1,6 +1,6 @@
 package com.simplestarter.rustrover.core.inject.resolve
 
-import com.simplestarter.rustrover.core.inject.model.ComponentRegistration
+import com.simplestarter.rustrover.core.base.model.ComponentRegistration
 
 /**
  * `#[inject(name = "…")]` 可选的组件名。
@@ -14,7 +14,7 @@ object InjectNameCandidates {
         kind: InjectKind,
         registrations: List<ComponentRegistration>,
         traitImpls: Map<String, Set<String>>,
-        aspectTypes: Set<String> = emptySet(),
+        excludedConcreteTypes: Set<String> = emptySet(),
     ): List<ComponentRegistration> {
         val available = InjectionResolver.availableRegistrations(registrations, traitImpls)
         return when (kind) {
@@ -22,7 +22,7 @@ object InjectNameCandidates {
                 available.filter { traitImpls[it.typeName]?.contains(kind.traitName) == true }
 
             is InjectKind.Concrete ->
-                available.filter { it.typeName == kind.typeName && it.typeName !in aspectTypes }
+                available.filter { it.typeName == kind.typeName && it.typeName !in excludedConcreteTypes }
 
             is InjectKind.AllOfTrait, InjectKind.Unsupported -> emptyList()
         }.distinctBy { it.name }.sortedBy { it.name }

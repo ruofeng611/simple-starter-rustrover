@@ -1,6 +1,6 @@
 package com.simplestarter.rustrover.core.config.completion
 
-import com.simplestarter.rustrover.core.config.rust.RustConfigStructs
+import com.simplestarter.rustrover.core.base.parse.RustConfigStructs
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -48,8 +48,8 @@ class ConfigCompletionFieldsTest {
     }
 
     @Test
-    fun `map table itself suggests value struct fields`() {
-        assertEquals(listOf("every", "name"), fieldNames("cron", "jobs"))
+    fun `map table itself only accepts dynamic keys`() {
+        assertTrue(fieldNames("cron", "jobs").isEmpty())
     }
 
     @Test

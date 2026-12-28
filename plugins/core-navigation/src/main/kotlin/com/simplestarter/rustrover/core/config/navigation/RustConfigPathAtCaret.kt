@@ -1,10 +1,19 @@
 package com.simplestarter.rustrover.core.config.navigation
 
+import com.simplestarter.rustrover.core.base.macro.AttributeArgumentKind
+import com.simplestarter.rustrover.core.base.macro.ConfigApiRegistry
+import com.simplestarter.rustrover.core.base.macro.ConfigPathAttributeRegistry
+import com.simplestarter.rustrover.core.base.parse.maskCommentsAndStrings
+import com.simplestarter.rustrover.core.base.parse.rawStringSpan
+import com.simplestarter.rustrover.core.base.parse.skipCharOrLifetime
+import com.simplestarter.rustrover.core.base.parse.skipComment
+import com.simplestarter.rustrover.core.base.parse.skipSingleLineString
+
 /**
  * 光标处识别出的配置路径引用。
  *
  * [preferTable] 为 true 表示路径指向配置表（`#[configuration]` / `get_config_to_struct`），
- * 为 false 表示指向具体键（`get_config_value_by_path` / `on_property`）。
+ * 为 false 表示指向具体键（`#[value]` / `get_config_value_by_path` / `on_property`）。
  */
 data class ConfigPathRef(val path: String, val preferTable: Boolean)
 
@@ -14,7 +23,7 @@ data class ConfigPathRef(val path: String, val preferTable: Boolean)
  * RustRover 未提供公开的 Rust PSI，因此这里基于文本回溯：
  * 1. 定位光标所在的字符串字面量（普通串、原始串）；
  * 2. 校验内容是否为合法点分路径；
- * 3. 回溯识别上下文：`#[configuration(...)]` 的前缀参数，或白名单配置 API 的路径参数。
+ * 3. 回溯识别上下文：`#[configuration(...)]` / `#[value(...)]` 的路径参数，或登记在 `ConfigApiRegistry` 中的配置 API 路径参数。
  */
 object RustConfigPathAtCaret {
 
@@ -23,7 +32,8 @@ object RustConfigPathAtCaret {
         val literal = findLiteral(text, offset) ?: findLiteral(text, offset - 1) ?: return null
         val path = literal.content
         if (!isConfigPath(path)) return null
-        return detectAttribute(text, literal, path) ?: detectCall(text, literal, path)
+        val masked = maskCommentsAndStrings(text)
+        return detectAttribute(masked, literal, path) ?: detectCall(masked, literal, path)
     }
 
     private data class Literal(
@@ -43,7 +53,7 @@ object RustConfigPathAtCaret {
                 '/' -> i = skipComment(text, i, windowEnd)
                 '\'' -> i = skipCharOrLifetime(text, i, windowEnd).coerceAtLeast(i + 1)
                 '"' -> {
-                    val close = skipNormalString(text, i, windowEnd)
+                    val close = skipSingleLineString(text, i, windowEnd)
                     if (isClosedQuote(text, i, close)) {
                         // 光标偏移是字符间隙：close-1 为闭合引号位置，光标可停在它之前
                         if (i < caret && caret < close) {
@@ -55,7 +65,7 @@ object RustConfigPathAtCaret {
                     }
                 }
                 'r', 'b', 'c' -> {
-                    val raw = tryRawString(text, i, windowEnd)
+                    val raw = rawStringSpan(text, i, windowEnd)
                     if (raw != null) {
                         if (i < caret && caret <= raw.contentEnd) {
                             return Literal(
@@ -76,62 +86,36 @@ object RustConfigPathAtCaret {
         return null
     }
 
-    private fun detectAttribute(text: String, literal: Literal, path: String): ConfigPathRef? {
+    private fun detectAttribute(masked: String, literal: Literal, path: String): ConfigPathRef? {
         val windowStart = maxOf(0, literal.tokenStart - CONTEXT_WINDOW)
-        val before = text.substring(windowStart, literal.tokenStart)
-        val match = CONFIGURATION_ATTRIBUTE.findAll(before).lastOrNull() ?: return null
+        val before = masked.substring(windowStart, literal.tokenStart)
+        val match = CONFIG_ATTRIBUTE.findAll(before)
+            .lastOrNull { ConfigPathAttributeRegistry.rule(it.groupValues[1]) != null }
+            ?: return null
+        val rule = ConfigPathAttributeRegistry.rule(match.groupValues[1]) ?: return null
         val openParen = windowStart + match.range.last
         if (openParen >= literal.tokenStart) return null
-        // 只有属性的直接参数才是前缀；条件表达式内嵌调用里的字符串不算
-        if (parenDepthAt(text, openParen, literal.tokenStart) != 1) return null
-        return when (classifyAttributeArgument(text, literal.tokenStart)) {
-            AttributeArgument.POSITIONAL, AttributeArgument.PREFIX ->
-                ConfigPathRef(path, preferTable = true)
-            AttributeArgument.OTHER -> null
-        }
+        // 只有属性的直接参数才是配置路径；条件表达式内嵌调用里的字符串不算
+        if (parenDepthAt(masked, openParen, literal.tokenStart) != 1) return null
+        val argument = classifyAttributeArgument(masked, literal.tokenStart)
+        if (!rule.accepts(argument)) return null
+        return ConfigPathRef(path, preferTable = rule.preferTable)
     }
 
-    private fun detectCall(text: String, literal: Literal, path: String): ConfigPathRef? {
+    private fun detectCall(masked: String, literal: Literal, path: String): ConfigPathRef? {
         val windowStart = maxOf(0, literal.tokenStart - CONTEXT_WINDOW)
-        val prefix = text.substring(windowStart, literal.tokenStart)
+        val prefix = masked.substring(windowStart, literal.tokenStart)
         val openLocal = findEnclosingParen(prefix) ?: return null
         val open = windowStart + openLocal
-        val callee = readCallee(text, open) ?: return null
+        val callee = readCallee(masked, open) ?: return null
+        val rule = ConfigApiRegistry.rule(callee.name) ?: return null
 
-        val isValueApi = callee.name == "get_config_value_by_path"
-        val isStructApi = callee.name == "get_config_to_struct"
-        val isConditionApi = callee.name == "on_property" || callee.name == "on_property_eq"
-        if (!isValueApi && !isStructApi && !isConditionApi) return null
-
-        // 方法调用：路径是第一个参数；自由/关联函数：前两个 API 的路径是第二个参数
-        val expectedIndex = if (isConditionApi || callee.isMethod) 0 else 1
-        val argumentIndex = countTopLevelCommas(text, open + 1, literal.tokenStart)
+        // 路径参数下标由调用形态决定：方法调用与自由/关联函数可能不同
+        val expectedIndex = rule.pathArgumentIndex(callee.isMethod)
+        val argumentIndex = countTopLevelCommas(masked, open + 1, literal.tokenStart)
         if (argumentIndex != expectedIndex) return null
 
-        return ConfigPathRef(path, preferTable = isStructApi)
-    }
-
-    private data class RawSpan(
-        val contentStart: Int,
-        val contentEnd: Int,
-        val tokenEnd: Int,
-    )
-
-    /** 识别 `r"..."`、`r#"..."#`、`br#"..."#` 等原始字符串。 */
-    private fun tryRawString(text: String, start: Int, limit: Int): RawSpan? {
-        var i = start
-        if (text[i] == 'b' || text[i] == 'c') i++
-        if (i >= limit || text[i] != 'r') return null
-        i++
-        val hashStart = i
-        while (i < limit && text[i] == '#') i++
-        if (i >= limit || text[i] != '"') return null
-        val hashes = i - hashStart
-        val contentStart = i + 1
-        val closing = "\"" + "#".repeat(hashes)
-        val close = text.indexOf(closing, contentStart)
-        if (close < 0 || close >= limit) return null
-        return RawSpan(contentStart, close, close + closing.length)
+        return ConfigPathRef(path, preferTable = rule.preferTable)
     }
 
     private data class Callee(val name: String, val isMethod: Boolean)
@@ -156,6 +140,7 @@ object RustConfigPathAtCaret {
                 i--
             }
             // 跳过后停在 `::` 之前，继续回退到函数名
+            while (i >= 0 && text[i].isWhitespace()) i--
             if (i >= 1 && text[i] == ':' && text[i - 1] == ':') i -= 2
             while (i >= 0 && text[i].isWhitespace()) i--
         }
@@ -170,27 +155,39 @@ object RustConfigPathAtCaret {
         return Callee(name, isMethod)
     }
 
-    /** 统计从开括号到当前参数之间、括号深度为 0 的逗号数量。 */
+    /** 统计从开括号到当前参数之间、括号与泛型深度均为 0 的逗号数量。 */
     private fun countTopLevelCommas(text: String, from: Int, until: Int): Int {
         var depth = 0
+        var angleDepth = 0
         var commas = 0
         var i = from
         while (i < until) {
             when (text[i]) {
                 '(', '[', '{' -> { depth++; i++ }
                 ')', ']', '}' -> { if (depth > 0) depth--; i++ }
-                ',' -> { if (depth == 0) commas++; i++ }
+                '<' -> {
+                    if (angleDepth > 0 || isTurbofishOpen(text, i, from)) angleDepth++
+                    i++
+                }
+                '>' -> { if (angleDepth > 0) angleDepth--; i++ }
+                ',' -> { if (depth == 0 && angleDepth == 0) commas++; i++ }
                 '/' -> i = skipComment(text, i, until).coerceAtLeast(i + 1)
                 '\'' -> i = skipCharOrLifetime(text, i, until).coerceAtLeast(i + 1)
-                '"' -> i = skipNormalString(text, i, until).coerceAtLeast(i + 1)
+                '"' -> i = skipSingleLineString(text, i, until).coerceAtLeast(i + 1)
                 'r', 'b', 'c' -> {
-                    val raw = tryRawString(text, i, until)
+                    val raw = rawStringSpan(text, i, until)
                     i = raw?.tokenEnd ?: (i + 1)
                 }
                 else -> i++
             }
         }
         return commas
+    }
+
+    private fun isTurbofishOpen(text: String, angle: Int, from: Int): Boolean {
+        var i = angle - 1
+        while (i >= from && text[i].isWhitespace()) i--
+        return i >= from && text[i] == ':' && i - 1 >= from && text[i - 1] == ':'
     }
 
     /** 返回前缀文本中最后一个未闭合的 `(`，即字符串所在调用的开括号。 */
@@ -203,9 +200,9 @@ object RustConfigPathAtCaret {
                 ')' -> { if (stack.isNotEmpty()) stack.removeLast(); i++ }
                 '/' -> i = skipComment(prefix, i, prefix.length).coerceAtLeast(i + 1)
                 '\'' -> i = skipCharOrLifetime(prefix, i, prefix.length).coerceAtLeast(i + 1)
-                '"' -> i = skipNormalString(prefix, i, prefix.length).coerceAtLeast(i + 1)
+                '"' -> i = skipSingleLineString(prefix, i, prefix.length).coerceAtLeast(i + 1)
                 'r', 'b', 'c' -> {
-                    val raw = tryRawString(prefix, i, prefix.length)
+                    val raw = rawStringSpan(prefix, i, prefix.length)
                     i = raw?.tokenEnd ?: (i + 1)
                 }
                 else -> i++
@@ -214,24 +211,22 @@ object RustConfigPathAtCaret {
         return stack.lastOrNull()
     }
 
-    private enum class AttributeArgument { POSITIONAL, PREFIX, OTHER }
-
-    /** 判断字符串位于 `#[configuration(...)]` 中哪个参数：位置参数、prefix、还是其他。 */
-    private fun classifyAttributeArgument(text: String, literalStart: Int): AttributeArgument {
+    /** 判断字符串位于属性实参的哪个位置：位置参数、具名参数或其他表达式。 */
+    private fun classifyAttributeArgument(text: String, literalStart: Int): AttributeArgumentKind {
         var i = literalStart - 1
         while (i >= 0 && text[i].isWhitespace()) i--
-        if (i < 0) return AttributeArgument.OTHER
+        if (i < 0) return AttributeArgumentKind.Other
         return when (text[i]) {
-            '(', ',' -> AttributeArgument.POSITIONAL
+            '(', ',' -> AttributeArgumentKind.Positional
             '=' -> {
                 var j = i - 1
                 while (j >= 0 && text[j].isWhitespace()) j--
                 val nameEnd = j + 1
                 while (j >= 0 && (text[j].isLetterOrDigit() || text[j] == '_')) j--
                 val name = text.substring(j + 1, nameEnd)
-                if (name == "prefix") AttributeArgument.PREFIX else AttributeArgument.OTHER
+                if (name.isEmpty()) AttributeArgumentKind.Other else AttributeArgumentKind.Named(name)
             }
-            else -> AttributeArgument.OTHER
+            else -> AttributeArgumentKind.Other
         }
     }
 
@@ -244,11 +239,11 @@ object RustConfigPathAtCaret {
         var i = openParen + 1
         while (i < until) {
             when (text[i]) {
-                '"' -> i = skipNormalString(text, i, until).coerceAtLeast(i + 1)
+                '"' -> i = skipSingleLineString(text, i, until).coerceAtLeast(i + 1)
                 '\'' -> i = skipCharOrLifetime(text, i, until).coerceAtLeast(i + 1)
                 '/' -> i = skipComment(text, i, until).coerceAtLeast(i + 1)
                 'r', 'b', 'c' -> {
-                    val raw = tryRawString(text, i, until)
+                    val raw = rawStringSpan(text, i, until)
                     i = raw?.tokenEnd ?: (i + 1)
                 }
                 '(' -> { depth++; i++ }
@@ -274,65 +269,8 @@ object RustConfigPathAtCaret {
     private fun isClosedQuote(text: String, quote: Int, close: Int): Boolean =
         close > quote + 1 && close <= text.length && text[close - 1] == '"'
 
-    /** 返回闭合引号之后的下标；遇到换行视为未闭合（普通字符串不能跨行）。 */
-    private fun skipNormalString(text: String, quote: Int, limit: Int): Int {
-        var i = quote + 1
-        while (i < limit) {
-            when (text[i]) {
-                '\\' -> i += 2
-                '"' -> return i + 1
-                '\n' -> return i
-                else -> i++
-            }
-        }
-        return limit
-    }
-
-    private fun skipCharOrLifetime(text: String, start: Int, limit: Int): Int {
-        if (start + 1 < limit && text[start + 1] == '\\') {
-            var i = start + 2
-            while (i < limit) {
-                if (text[i] == '\n') return i
-                if (text[i] == '\'') return i + 1
-                i++
-            }
-            return limit
-        }
-        if (start + 2 < limit && text[start + 2] == '\'') return start + 3
-        return start + 1
-    }
-
-    private fun skipComment(text: String, start: Int, limit: Int): Int {
-        if (start + 1 >= limit) return start + 1
-        return when (text[start + 1]) {
-            '/' -> {
-                val newline = text.indexOf('\n', start)
-                if (newline < 0 || newline >= limit) limit else newline + 1
-            }
-            '*' -> skipBlockComment(text, start, limit)
-            else -> start + 1
-        }
-    }
-
-    private fun skipBlockComment(text: String, start: Int, limit: Int): Int {
-        var depth = 0
-        var i = start
-        while (i < limit) {
-            when {
-                text.startsWith("/*", i) -> { depth++; i += 2 }
-                text.startsWith("*/", i) -> {
-                    depth--
-                    i += 2
-                    if (depth == 0) return i
-                }
-                else -> i++
-            }
-        }
-        return limit
-    }
-
-    private val CONFIGURATION_ATTRIBUTE =
-        Regex("""#\[\s*(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*configuration\s*\(""")
+    private val CONFIG_ATTRIBUTE =
+        Regex("""#\[\s*(?:::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*)\s*\(""")
 
     private const val CONTEXT_WINDOW = 2000
     private const val MAX_PATH_LENGTH = 256

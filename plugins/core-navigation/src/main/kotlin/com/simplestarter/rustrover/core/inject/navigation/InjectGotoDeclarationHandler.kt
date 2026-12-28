@@ -5,9 +5,8 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.project.DumbService
 import com.intellij.psi.PsiElement
+import com.simplestarter.rustrover.core.base.macro.MacroRegistry
 import com.simplestarter.rustrover.core.inject.index.InjectionIndexService
-import com.simplestarter.rustrover.core.inject.model.RustInjectionModel
-import com.simplestarter.rustrover.core.inject.model.mentionsAttribute
 import com.simplestarter.rustrover.core.inject.resolve.InjectKind
 import com.simplestarter.rustrover.core.inject.resolve.InjectionResolver
 
@@ -29,20 +28,20 @@ class InjectGotoDeclarationHandler : GotoDeclarationHandler {
         if (DumbService.isDumb(project)) return null
 
         val text = editor.document.text
-        if (!mentionsAttribute(text, "inject") && !mentionsAttribute(text, "provider")) return null
-        val site = RustInjectionModel.parse(text).sites.firstOrNull { source ->
+        if (!MacroRegistry.mentionsAnyAttribute(text, MacroRegistry.injectionUsageAttributes)) return null
+        val snapshot = project.service<InjectionIndexService>().snapshot()
+        val site = snapshot.recordOf(file)?.injection?.sites?.firstOrNull { source ->
             offset in source.attributeStart..source.attributeEnd ||
                 offset in source.nameOffset..(source.nameOffset + source.fieldName.length)
         } ?: return null
 
         val kind = InjectionResolver.kindOf(site)
         if (kind == InjectKind.Unsupported) return null
-        val snapshot = project.service<InjectionIndexService>().snapshot()
         val registrations = InjectionResolver.resolve(
             kind,
             snapshot.registrations,
             snapshot.traitImpls,
-            snapshot.aspectTypes,
+            snapshot.excludedConcreteTypes,
         )
         if (registrations.isEmpty()) return null
         val targets = navigationTargets(project, registrations, snapshot)

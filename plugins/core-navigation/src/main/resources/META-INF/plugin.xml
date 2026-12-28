@@ -9,6 +9,12 @@
 
     <depends>com.intellij.modules.platform</depends>
 
+    <extensionPoints>
+        <extensionPoint qualifiedName="com.simplestarter.rustrover.core.registryFeature"
+                        interface="com.simplestarter.rustrover.core.base.api.RegistryFeature"
+                        dynamic="true"/>
+    </extensionPoints>
+
     <extensions defaultExtensionNs="com.intellij">
         <!-- SimpleStarterFacetDetector 是轻量服务，由 @Service(Service.Level.PROJECT) 注解注册，无需在此声明 -->
         <!-- 项目打开、索引就绪后执行一次，用于输出探测回执 -->
@@ -19,14 +25,14 @@
         <fileIconProvider implementation="com.simplestarter.rustrover.core.config.icon.SimpleStarterTomlIconProvider"/>
         <!-- application*.toml 的点分路径 -> 文件内偏移索引 -->
         <fileBasedIndex implementation="com.simplestarter.rustrover.core.config.index.ApplicationTomlIndex"/>
-        <!-- 光标停在 #[configuration("x")] / 配置 API 路径字符串上时跳转到 TOML -->
+        <!-- 光标停在 #[configuration("x")] / #[value("x")] / 配置 API 路径字符串上时跳转到 TOML -->
         <gotoDeclarationHandler implementation="com.simplestarter.rustrover.core.config.navigation.ConfigGotoDeclarationHandler"/>
         <!-- 光标停在 application*.toml 的键/表头上时反跳到 #[configuration] 结构体或字段 -->
         <gotoDeclarationHandler implementation="com.simplestarter.rustrover.core.config.navigation.ConfigReverseGotoHandler"/>
         <!-- application*.toml 中按表头补全配置结构体字段名 -->
         <completion.contributor language="any"
                                 implementationClass="com.simplestarter.rustrover.core.config.completion.ConfigKeyCompletionContributor"/>
-        <!-- #[inject] 字段 / provider 参数、注册名、#[aspect] 被代理方法行首的 gutter 图标与点击跳转 -->
+        <!-- #[inject] 字段 / provider 参数、注册名行首的 gutter 图标与点击跳转 -->
         <codeInsight.lineMarkerProvider language="Rust"
                                         implementationClass="com.simplestarter.rustrover.core.inject.navigation.InjectLineMarkerProvider"/>
         <!-- 光标停在 #[inject] 属性或注入字段/参数名上时跳转到提供组件 -->
@@ -36,19 +42,25 @@
         <!-- #[inject("…")] / #[inject(name = "…")] 字符串内补全可注入的组件名 -->
         <completion.contributor language="Rust"
                                 implementationClass="com.simplestarter.rustrover.core.inject.completion.InjectNameCompletionContributor"/>
-        <!-- 光标停在 #[aspect(advice = [...])] / #[advise(...)] 的 advice 类型上时跳转到组件声明 -->
-        <gotoDeclarationHandler implementation="com.simplestarter.rustrover.core.inject.navigation.AdviceGotoDeclarationHandler"/>
-        <!-- #[aspect(advice = [...])] / #[advise(...)] 列表内按切面模式补全 advice 组件类型 -->
-        <completion.contributor language="Rust"
-                                implementationClass="com.simplestarter.rustrover.core.inject.completion.AdviceNameCompletionContributor"/>
-        <!-- #[inject(name = "…")] 中按名解析不到的组件名给出警告并可快速修复 -->
+        <!-- #[inject(name = "…")] 中按名字静态解析不到的组件名给出弱警告并可快速修复 -->
         <localInspection language="Rust"
                          shortName="SimpleStarterInjectName"
                          displayName="Injected component name"
                          groupName="Simple Starter"
                          enabledByDefault="true"
-                         level="WARNING"
+                         level="WEAK WARNING"
                          implementationClass="com.simplestarter.rustrover.core.inject.inspection.InjectNameInspection"/>
+        <!-- 光标停在 publish_event / publish 调用或显式事件类型上时跳转到事件监听器实现 -->
+        <gotoDeclarationHandler implementation="com.simplestarter.rustrover.core.event.navigation.EventGotoDeclarationHandler"/>
+        <!-- 光标停在 #[event_listener] impl EventListener<E> 的事件类型 E 上时列出事件发布位置 -->
+        <gotoDeclarationHandler implementation="com.simplestarter.rustrover.core.event.navigation.EventReverseGotoDeclarationHandler"/>
+        <!-- 事件发布调用与监听器声明行首的 gutter 图标与点击跳转 -->
+        <codeInsight.lineMarkerProvider language="Rust"
+                                        implementationClass="com.simplestarter.rustrover.core.event.navigation.EventLineMarkerProvider"/>
+    </extensions>
+
+    <extensions defaultExtensionNs="com.simplestarter.rustrover.core">
+        <registryFeature implementation="com.simplestarter.rustrover.core.event.registry.EventRegistryFeature"/>
     </extensions>
 
     <actions>

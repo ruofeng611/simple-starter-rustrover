@@ -1,7 +1,7 @@
 package com.simplestarter.rustrover.core.inject.resolve
 
-import com.simplestarter.rustrover.core.inject.model.ComponentRegistration
-import com.simplestarter.rustrover.core.inject.model.InjectionSite
+import com.simplestarter.rustrover.core.base.model.ComponentRegistration
+import com.simplestarter.rustrover.core.base.model.InjectionSite
 import java.util.IdentityHashMap
 
 /** 一条注入使用记录；payload 承载反向查询需要的定位信息。 */
@@ -16,14 +16,14 @@ internal fun <T> reverseInjectionUses(
     uses: List<InjectionUse<T>>,
     registrations: List<ComponentRegistration>,
     traitImpls: Map<String, Set<String>>,
-    aspectTypes: Set<String> = emptySet(),
+    excludedConcreteTypes: Set<String> = emptySet(),
 ): Map<ComponentRegistration, List<T>> {
     val result = IdentityHashMap<ComponentRegistration, MutableList<T>>()
     val available = InjectionResolver.availableRegistrations(registrations, traitImpls)
     for (use in uses) {
         val kind = InjectionResolver.kindOf(use.site)
         if (kind == InjectKind.Unsupported) continue
-        for (registration in InjectionResolver.resolveAmong(kind, available, traitImpls, aspectTypes)) {
+        for (registration in InjectionResolver.resolveAmong(kind, available, traitImpls, excludedConcreteTypes)) {
             result.getOrPut(registration) { ArrayList() } += use.payload
         }
     }

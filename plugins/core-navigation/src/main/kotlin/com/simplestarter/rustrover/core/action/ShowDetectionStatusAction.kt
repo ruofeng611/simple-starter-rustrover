@@ -10,10 +10,11 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.text.StringUtil
-import com.simplestarter.rustrover.core.config.cargo.CargoDependencySources
+import com.simplestarter.rustrover.core.base.cargo.CargoDependencySources
+import com.simplestarter.rustrover.core.i18n.SimpleStarterCoreBundle
 import com.simplestarter.rustrover.core.config.icon.SimpleStarterTomlIconProvider
-import com.simplestarter.rustrover.core.facet.SimpleStarterDetection
-import com.simplestarter.rustrover.core.facet.SimpleStarterFacetDetector
+import com.simplestarter.rustrover.core.base.facet.SimpleStarterDetection
+import com.simplestarter.rustrover.core.base.facet.SimpleStarterFacetDetector
 
 /**
  * Tools 菜单中的诊断动作：重新探测当前项目并弹出通知。
@@ -57,8 +58,9 @@ class ShowDetectionStatusAction : AnAction() {
     private fun notify(project: Project, detection: SimpleStarterDetection) {
         val content = if (detection.detected) {
             buildString {
-                append("检测到 simple-starter 依赖。")
-                append("<br>相关 crate：")
+                append(SimpleStarterCoreBundle.text("detection.detected"))
+                append("<br>")
+                append(SimpleStarterCoreBundle.text("detection.crates"))
                 append(StringUtil.escapeXmlEntities(detection.crates.joinToString(", ")))
                 for (hit in detection.hits) {
                     append("<br><b>")
@@ -68,12 +70,16 @@ class ShowDetectionStatusAction : AnAction() {
                 }
             }
         } else {
-            "当前项目的 Cargo.toml 中未发现 simple-starter 依赖。"
+            SimpleStarterCoreBundle.text("detection.notFound")
         }
         // 通知内容按 HTML 渲染，路径等动态文本先转义，避免被当成标签
         val notification = NotificationGroupManager.getInstance()
             .getNotificationGroup("SimpleStarterCore")
-            .createNotification("Simple Starter 检测结果", content, NotificationType.INFORMATION)
+            .createNotification(
+                SimpleStarterCoreBundle.text("detection.title"),
+                content,
+                NotificationType.INFORMATION,
+            )
         Notifications.Bus.notify(notification, project)
     }
 }

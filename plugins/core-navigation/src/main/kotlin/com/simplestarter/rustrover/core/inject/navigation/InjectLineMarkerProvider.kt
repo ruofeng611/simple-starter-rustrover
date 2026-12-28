@@ -5,30 +5,28 @@ import com.intellij.codeInsight.daemon.LineMarkerProvider
 import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.markup.GutterIconRenderer
 import com.intellij.openapi.project.DumbService
-import com.intellij.openapi.ui.popup.JBPopupFactory
 import com.intellij.openapi.util.IconLoader
 import com.intellij.openapi.util.TextRange
 import com.intellij.psi.PsiElement
-import com.intellij.ui.awt.RelativePoint
+import com.simplestarter.rustrover.core.base.macro.MacroRegistry
+import com.simplestarter.rustrover.core.base.model.ComponentRegistration
+import com.simplestarter.rustrover.core.base.model.ConditionSpec
+import com.simplestarter.rustrover.core.base.model.InjectionSite
+import com.simplestarter.rustrover.core.base.model.RegistrationKind
+import com.simplestarter.rustrover.core.base.navigation.NavigationTarget
+import com.simplestarter.rustrover.core.base.navigation.anchorsByOffset
+import com.simplestarter.rustrover.core.base.navigation.navigateToTargets
+import com.simplestarter.rustrover.core.i18n.SimpleStarterCoreBundle
 import com.simplestarter.rustrover.core.inject.index.InjectionIndexService
-import com.simplestarter.rustrover.core.inject.model.ComponentRegistration
-import com.simplestarter.rustrover.core.inject.model.ConditionSpec
-import com.simplestarter.rustrover.core.inject.model.InjectionSite
-import com.simplestarter.rustrover.core.inject.model.ProxiedMethod
-import com.simplestarter.rustrover.core.inject.model.RegistrationKind
-import com.simplestarter.rustrover.core.inject.model.RustInjectionModel
-import com.simplestarter.rustrover.core.inject.model.mentionsAttribute
 import com.simplestarter.rustrover.core.inject.resolve.InjectKind
 import com.simplestarter.rustrover.core.inject.resolve.InjectionResolver
-import com.simplestarter.rustrover.core.navigation.NavigationTarget
 import java.awt.event.MouseEvent
 
 /**
- * 注入与 advice 的 gutter 图标。
+ * 注入的 gutter 图标。
  *
  * - `#[inject]` 字段 / provider 参数：橙色插头，点击跳转到提供该组件的声明；
- * - `#[component]` / `#[provider]` / `#[configuration]` 声明：蓝色反向插头，点击列出注入该组件的站点；
- * - `#[aspect]` impl 内被代理方法：紫色箭头，点击跳到生效的 advice 实现。
+ * - `#[component]` / `#[provider]` / `#[configuration]` 声明：蓝色反向插头，点击列出注入该组件的站点。
  */
 class InjectLineMarkerProvider : LineMarkerProvider {
 
@@ -45,15 +43,14 @@ class InjectLineMarkerProvider : LineMarkerProvider {
         if (DumbService.isDumb(project)) return
 
         val text = file.text
-        val hasInjectUsage = mentionsAttribute(text, "inject")
-        val hasRegistration = REGISTRATION_ATTRIBUTES.any { mentionsAttribute(text, it) }
-        val hasAspectUsage = mentionsAttribute(text, "aspect")
-        if (!hasInjectUsage && !hasRegistration && !hasAspectUsage) return
-        val source = RustInjectionModel.parse(text)
-        if (source.sites.isEmpty() && source.registrations.isEmpty() && source.proxiedMethods.isEmpty()) return
+        val hasInjectUsage = MacroRegistry.mentionsAnyAttribute(text, MacroRegistry.injectAttributes)
+        val hasRegistration = MacroRegistry.mentionsAnyAttribute(text, MacroRegistry.registrationAttributes)
+        if (!hasInjectUsage && !hasRegistration) return
 
         val snapshot = project.service<InjectionIndexService>().snapshot()
         if (snapshot.registrations.isEmpty()) return
+        val source = snapshot.recordOf(virtualFile)?.injection ?: return
+        if (source.sites.isEmpty() && source.registrations.isEmpty()) return
         val anchors = anchorsByOffset(elements)
 
         for (site in source.sites) {
@@ -63,7 +60,7 @@ class InjectLineMarkerProvider : LineMarkerProvider {
                 kind,
                 snapshot.registrations,
                 snapshot.traitImpls,
-                snapshot.aspectTypes,
+                snapshot.excludedConcreteTypes,
             )
             if (registrations.isEmpty()) continue
             val anchor = anchors[site.nameOffset] ?: continue
@@ -83,13 +80,6 @@ class InjectLineMarkerProvider : LineMarkerProvider {
             if (targets.isEmpty()) continue
             result += reverseMarker(anchor, registration, occurrences, targets)
         }
-
-        for (method in source.proxiedMethods) {
-            val anchor = anchors[method.nameOffset] ?: continue
-            val targets = adviceNavigationTargets(project, method, snapshot)
-            if (targets.isEmpty()) continue
-            result += adviceMarker(anchor, method, targets)
-        }
     }
 
     private fun marker(
@@ -99,11 +89,14 @@ class InjectLineMarkerProvider : LineMarkerProvider {
         targets: List<NavigationTarget>,
     ): LineMarkerInfo<PsiElement> {
         val tooltip = if (registrations.size == 1) {
-            "Injected from ${describe(registrations[0])}"
+            SimpleStarterCoreBundle.text("injection.from.single", describe(registrations[0]))
         } else {
-            "Injected from ${registrations.size} components: " +
-                registrations.take(4).joinToString(", ") { it.name } +
-                if (registrations.size > 4) ", …" else ""
+            SimpleStarterCoreBundle.text(
+                "injection.from.multiple",
+                registrations.size,
+                registrations.take(4).joinToString(", ") { it.name },
+                if (registrations.size > 4) ", …" else "",
+            )
         }
         val range = TextRange(site.nameOffset, site.nameOffset + site.fieldName.length)
         return LineMarkerInfo(
@@ -111,9 +104,12 @@ class InjectLineMarkerProvider : LineMarkerProvider {
             range,
             ICON,
             { _: PsiElement -> tooltip },
-            { event: MouseEvent, _: PsiElement -> navigate(targets, "Injected From", event) },
+            {
+                event: MouseEvent, _: PsiElement ->
+                navigateToTargets(targets, SimpleStarterCoreBundle.text("injection.from.title"), event)
+            },
             GutterIconRenderer.Alignment.LEFT,
-            { "Injected component" },
+            { SimpleStarterCoreBundle.text("injection.from.accessible") },
         )
     }
 
@@ -123,107 +119,56 @@ class InjectLineMarkerProvider : LineMarkerProvider {
         occurrences: List<InjectionIndexService.SiteOccurrence>,
         targets: List<NavigationTarget>,
     ): LineMarkerInfo<PsiElement> {
-        val prefix = if (registration.condition == ConditionSpec.Unknown) {
-            "May be injected into"
+        val conditional = registration.condition == ConditionSpec.Unknown
+        val key = if (occurrences.size == 1) {
+            if (conditional) "injection.into.maybe.single" else "injection.into.single"
         } else {
-            "Injected into"
+            if (conditional) "injection.into.maybe.multiple" else "injection.into.multiple"
         }
         val tooltip = if (occurrences.size == 1) {
-            "$prefix ${describeSite(occurrences[0].site)}"
+            SimpleStarterCoreBundle.text(key, describeSite(occurrences[0].site))
         } else {
-            "$prefix ${occurrences.size} places: " +
-                occurrences.take(4).joinToString(", ") { describeSite(it.site) } +
-                if (occurrences.size > 4) ", …" else ""
+            SimpleStarterCoreBundle.text(
+                key,
+                occurrences.size,
+                occurrences.take(4).joinToString(", ") { describeSite(it.site) },
+                if (occurrences.size > 4) ", …" else "",
+            )
         }
         val range = TextRange(
             registration.declarationOffset,
-            registration.declarationOffset + registration.typeName.length,
+            registration.declarationOffset + registration.declarationName.length,
         )
         return LineMarkerInfo(
             anchor,
             range,
             REVERSE_ICON,
             { _: PsiElement -> tooltip },
-            { event: MouseEvent, _: PsiElement -> navigate(targets, "Injected Into", event) },
+            {
+                event: MouseEvent, _: PsiElement ->
+                navigateToTargets(targets, SimpleStarterCoreBundle.text("injection.into.title"), event)
+            },
             GutterIconRenderer.Alignment.LEFT,
-            { "Injected into" },
+            { SimpleStarterCoreBundle.text("injection.into.accessible") },
         )
-    }
-
-    private fun adviceMarker(
-        anchor: PsiElement,
-        method: ProxiedMethod,
-        targets: List<NavigationTarget>,
-    ): LineMarkerInfo<PsiElement> {
-        val tooltip = if (targets.size == 1) {
-            "Advice 实现：${targets[0].name}"
-        } else {
-            "Advice 实现（${targets.size}）：" +
-                targets.take(4).joinToString(", ") { it.name } +
-                if (targets.size > 4) ", …" else ""
-        }
-        val range = TextRange(method.nameOffset, method.nameOffset + method.methodName.length)
-        return LineMarkerInfo(
-            anchor,
-            range,
-            ADVICE_ICON,
-            { _: PsiElement -> tooltip },
-            { event: MouseEvent, _: PsiElement -> navigate(targets, "Advice 实现", event) },
-            GutterIconRenderer.Alignment.LEFT,
-            { "Advice 实现" },
-        )
-    }
-
-    private fun navigate(targets: List<NavigationTarget>, title: String, event: MouseEvent?) {
-        if (targets.isEmpty()) return
-        if (targets.size == 1) {
-            targets[0].navigate(true)
-            return
-        }
-        val entries = targets.map { PopupEntry(it.toString(), it) }
-        val popup = JBPopupFactory.getInstance()
-            .createPopupChooserBuilder(entries)
-            .setTitle(title)
-            .setItemChosenCallback { it.target.navigate(true) }
-            .createPopup()
-        if (event != null) {
-            popup.show(RelativePoint(event))
-        } else {
-            popup.showInFocusCenter()
-        }
-    }
-
-    private fun anchorsByOffset(elements: List<PsiElement>): Map<Int, PsiElement> {
-        val anchors = HashMap<Int, PsiElement>()
-        for (element in elements) {
-            val offset = element.textRange.startOffset
-            val existing = anchors[offset]
-            if (existing == null || (existing.firstChild != null && element.firstChild == null)) {
-                anchors[offset] = element
-            }
-        }
-        return anchors
     }
 
     private fun describe(registration: ComponentRegistration): String = when (registration.kind) {
-        RegistrationKind.COMPONENT -> "component ${registration.name}"
-        RegistrationKind.PROVIDER -> "provider ${registration.name}"
-        RegistrationKind.CONFIGURATION -> "configuration ${registration.name}"
+        RegistrationKind.COMPONENT ->
+            SimpleStarterCoreBundle.text("component.kind.component", registration.name)
+
+        RegistrationKind.PROVIDER ->
+            SimpleStarterCoreBundle.text("component.kind.provider", registration.name)
+
+        RegistrationKind.CONFIGURATION ->
+            SimpleStarterCoreBundle.text("component.kind.configuration", registration.name)
     }
 
     private fun describeSite(site: InjectionSite): String = "${site.ownerName}.${site.fieldName}"
-
-    private data class PopupEntry(val label: String, val target: NavigationTarget) {
-        override fun toString(): String = label
-    }
 
     private companion object {
         private val ICON = IconLoader.getIcon("/icons/simpleStarterInject.svg", InjectLineMarkerProvider::class.java)
         private val REVERSE_ICON =
             IconLoader.getIcon("/icons/simpleStarterInjectReverse.svg", InjectLineMarkerProvider::class.java)
-        private val ADVICE_ICON =
-            IconLoader.getIcon("/icons/simpleStarterAdvice.svg", InjectLineMarkerProvider::class.java)
-        // 属性名而非 `#[component` 字面量，兼容限定路径属性
-        private val REGISTRATION_ATTRIBUTES = listOf("component", "provider", "configuration")
     }
 }

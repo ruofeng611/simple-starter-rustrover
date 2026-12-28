@@ -3,13 +3,10 @@ package com.simplestarter.rustrover.core.config.navigation
 import com.intellij.codeInsight.navigation.actions.GotoDeclarationHandler
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.project.DumbService
-import com.intellij.openapi.project.guessProjectDir
 import com.intellij.psi.PsiElement
-import com.intellij.psi.PsiManager
 import com.simplestarter.rustrover.core.config.index.ConfigKeyIndex
 import com.simplestarter.rustrover.core.config.text.TomlKeyKind
-import com.simplestarter.rustrover.core.navigation.NavigationTarget
-import com.simplestarter.rustrover.core.navigation.relativePath
+import com.simplestarter.rustrover.core.base.navigation.navigationTarget
 
 /**
  * Rust 配置字符串 → `application*.toml` 的单向跳转。
@@ -33,16 +30,12 @@ class ConfigGotoDeclarationHandler : GotoDeclarationHandler {
         val locations = ConfigKeyIndex.lookup(project, reference.path, reference.preferTable)
         if (locations.isEmpty()) return null
 
-        val psiManager = PsiManager.getInstance(project)
-        val baseDir = project.guessProjectDir()
         val targets = locations.mapNotNull { location ->
-            val psiFile = psiManager.findFile(location.file) ?: return@mapNotNull null
-            val locationText = relativePath(location.file, baseDir)
             val label = when (location.kind) {
-                TomlKeyKind.TABLE -> "[${reference.path}] — $locationText"
-                TomlKeyKind.KEY -> "${reference.path} — $locationText"
+                TomlKeyKind.TABLE -> "[${reference.path}]"
+                TomlKeyKind.KEY -> reference.path
             }
-            NavigationTarget(psiFile, label, locationText, location.offset)
+            navigationTarget(project, location.file, label, location.offset)
         }
         return targets.takeIf { it.isNotEmpty() }?.toTypedArray()
     }

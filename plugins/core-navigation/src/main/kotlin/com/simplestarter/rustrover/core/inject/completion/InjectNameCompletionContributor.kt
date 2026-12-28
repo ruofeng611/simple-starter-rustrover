@@ -10,9 +10,8 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.project.DumbService
 import com.intellij.patterns.PlatformPatterns
 import com.intellij.util.ProcessingContext
+import com.simplestarter.rustrover.core.base.macro.MacroRegistry
 import com.simplestarter.rustrover.core.inject.index.InjectionIndexService
-import com.simplestarter.rustrover.core.inject.model.RustInjectionModel
-import com.simplestarter.rustrover.core.inject.model.mentionsAttribute
 import com.simplestarter.rustrover.core.inject.resolve.InjectKind
 import com.simplestarter.rustrover.core.inject.resolve.InjectNameCandidates
 import com.simplestarter.rustrover.core.inject.resolve.InjectionResolver
@@ -39,21 +38,21 @@ class InjectNameCompletionContributor : CompletionContributor() {
                     val project = parameters.position.project
                     if (DumbService.isDumb(project)) return
                     val text = parameters.editor.document.text
-                    if (!mentionsAttribute(text, "inject")) return
+                    if (!MacroRegistry.mentionsAnyAttribute(text, MacroRegistry.injectAttributes)) return
 
                     val offset = parameters.offset
-                    val site = RustInjectionModel.parse(text).sites.firstOrNull {
+                    val snapshot = project.service<InjectionIndexService>().snapshot()
+                    val site = snapshot.recordOf(file)?.injection?.sites?.firstOrNull {
                         it.nameStart >= 0 && offset in it.nameStart..it.nameEnd
                     } ?: return
                     val kind = InjectionResolver.kindOf(site)
                     if (kind is InjectKind.AllOfTrait || kind == InjectKind.Unsupported) return
 
-                    val snapshot = project.service<InjectionIndexService>().snapshot()
                     val candidates = InjectNameCandidates.forKind(
                         kind,
                         snapshot.registrations,
                         snapshot.traitImpls,
-                        snapshot.aspectTypes,
+                        snapshot.excludedConcreteTypes,
                     )
                     if (candidates.isEmpty()) return
 

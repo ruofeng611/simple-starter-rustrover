@@ -1,9 +1,9 @@
 package com.simplestarter.rustrover.core.inject.resolve
 
-import com.simplestarter.rustrover.core.inject.model.ComponentRegistration
-import com.simplestarter.rustrover.core.inject.model.ConditionSpec
-import com.simplestarter.rustrover.core.inject.model.InjectionSite
-import com.simplestarter.rustrover.core.inject.model.shortTypeName
+import com.simplestarter.rustrover.core.base.model.ComponentRegistration
+import com.simplestarter.rustrover.core.base.model.ConditionSpec
+import com.simplestarter.rustrover.core.base.model.InjectionSite
+import com.simplestarter.rustrover.core.base.parse.shortTypeName
 
 sealed interface InjectKind {
     data class AllOfTrait(val traitName: String) : InjectKind
@@ -32,9 +32,9 @@ object InjectionResolver {
         kind: InjectKind,
         registrations: List<ComponentRegistration>,
         traitImpls: Map<String, Set<String>>,
-        aspectTypes: Set<String> = emptySet(),
+        excludedConcreteTypes: Set<String> = emptySet(),
     ): List<ComponentRegistration> =
-        resolveAmong(kind, availableRegistrations(registrations, traitImpls), traitImpls, aspectTypes)
+        resolveAmong(kind, availableRegistrations(registrations, traitImpls), traitImpls, excludedConcreteTypes)
 
     /**
      * 按注册期条件剔除可静态判定的退位项。
@@ -54,7 +54,7 @@ object InjectionResolver {
         kind: InjectKind,
         available: List<ComponentRegistration>,
         traitImpls: Map<String, Set<String>>,
-        aspectTypes: Set<String> = emptySet(),
+        excludedConcreteTypes: Set<String> = emptySet(),
     ): List<ComponentRegistration> = when (kind) {
         InjectKind.Unsupported -> emptyList()
 
@@ -71,8 +71,8 @@ object InjectionResolver {
         }
 
         is InjectKind.Concrete -> {
-            // `#[aspect]` 代理后的处理器以代理类型登记，具体类型注入在运行期解析不到
-            val ofType = available.filter { it.typeName == kind.typeName && it.typeName !in aspectTypes }
+            // 被扩展排除的具体类型在运行期无法按类型解析
+            val ofType = available.filter { it.typeName == kind.typeName && it.typeName !in excludedConcreteTypes }
             when {
                 kind.requestedName != null -> ofType.filter { it.name == kind.requestedName }
 
@@ -96,12 +96,14 @@ object InjectionResolver {
         ConditionSpec.Unconditional, ConditionSpec.Unknown -> false
 
         is ConditionSpec.MissingType -> registrations.any {
-            it !== registration && it.name != registration.name && it.typeName == condition.typeName
+            it !== registration && it.name != registration.name && it.typeName == condition.typeName &&
+                it.condition != ConditionSpec.Unknown
         }
 
         is ConditionSpec.MissingTrait -> registrations.any {
             it !== registration && it.name != registration.name &&
-                traitImpls[it.typeName]?.contains(condition.traitName) == true
+                traitImpls[it.typeName]?.contains(condition.traitName) == true &&
+                it.condition != ConditionSpec.Unknown
         }
     }
 
@@ -116,14 +118,14 @@ object InjectionResolver {
     ): Boolean = traitImpls[registration.typeName]?.contains(traitName) == true
 
     private fun parseKind(typeText: String, requestedName: String?): InjectKind {
-        val compact = typeText.filterNot { it.isWhitespace() }
-        val vec = typeArgument(compact, "Vec")
+        val type = typeText.trim()
+        val vec = typeArgument(type, "Vec")
         if (vec != null) {
             val arc = typeArgument(vec, "Arc") ?: return InjectKind.Unsupported
             val traitName = traitObjectName(arc) ?: return InjectKind.Unsupported
             return InjectKind.AllOfTrait(traitName)
         }
-        val arc = typeArgument(compact, "Arc") ?: return InjectKind.Unsupported
+        val arc = typeArgument(type, "Arc") ?: return InjectKind.Unsupported
         traitObjectName(arc)?.let { return InjectKind.Trait(it, requestedName) }
         val typeName = shortTypeName(arc)
         if (typeName.isEmpty()) return InjectKind.Unsupported
@@ -131,16 +133,25 @@ object InjectionResolver {
     }
 
     private fun typeArgument(type: String, name: String): String? {
-        val open = type.indexOf('<')
-        if (open < 0 || !type.endsWith(">")) return null
-        val head = type.substring(0, open).substringAfterLast("::").trim()
+        val value = type.trim()
+        val open = value.indexOf('<')
+        if (open < 0 || !value.endsWith(">")) return null
+        val head = value.substring(0, open).substringAfterLast("::").trim()
         if (head != name) return null
-        return type.substring(open + 1, type.length - 1)
+        return value.substring(open + 1, value.length - 1).trim()
     }
 
-    private fun traitObjectName(type: String): String? {
-        if (!type.startsWith("dyn")) return null
-        val rest = type.removePrefix("dyn").substringBefore('+')
+    private fun traitObjectName(raw: String): String? {
+        val type = raw.trim()
+        if (!type.startsWith("dyn") || type.length == 3) return null
+        val boundary = type[3]
+        if (!boundary.isWhitespace() && boundary != '(') return null
+        var rest = type.substring(3).trim()
+        if (rest.startsWith("(")) {
+            val close = rest.lastIndexOf(')')
+            rest = (if (close > 0) rest.substring(1, close) else rest.substring(1)).trim()
+        }
+        rest = rest.substringBefore('+').trim()
         return shortTypeName(rest).ifEmpty { null }
     }
 }

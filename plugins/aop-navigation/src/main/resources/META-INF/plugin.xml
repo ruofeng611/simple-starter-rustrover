@@ -1,0 +1,27 @@
+<idea-plugin>
+    <id>com.simplestarter.rustrover.aop</id>
+    <name>Simple Starter AOP Navigation</name>
+    <vendor>simple-starter</vendor>
+
+    <description><![CDATA[
+        AOP advice navigation support for the simple-starter Rust framework.
+    ]]></description>
+
+    <depends>com.intellij.modules.platform</depends>
+    <depends>com.simplestarter.rustrover.core</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <!-- 光标停在 #[aspect(advice = [...])] / #[advise(...)] 的 advice 类型上时跳转到组件声明 -->
+        <gotoDeclarationHandler implementation="com.simplestarter.rustrover.aop.navigation.AdviceGotoDeclarationHandler"/>
+        <!-- #[aspect(advice = [...])] / #[advise(...)] 列表内按切面模式补全 advice 组件类型 -->
+        <completion.contributor language="Rust"
+                                implementationClass="com.simplestarter.rustrover.aop.completion.AdviceNameCompletionContributor"/>
+        <!-- #[aspect] impl 内被代理方法行首的 gutter 图标与点击跳转 -->
+        <codeInsight.lineMarkerProvider language="Rust"
+                                        implementationClass="com.simplestarter.rustrover.aop.navigation.AdviceLineMarkerProvider"/>
+    </extensions>
+
+    <extensions defaultExtensionNs="com.simplestarter.rustrover.core">
+        <registryFeature implementation="com.simplestarter.rustrover.aop.registry.AdviceRegistryFeature"/>
+    </extensions>
+</idea-plugin>

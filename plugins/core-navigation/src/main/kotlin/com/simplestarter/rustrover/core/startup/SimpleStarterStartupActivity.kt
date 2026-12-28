@@ -7,10 +7,10 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.startup.ProjectActivity
-import com.simplestarter.rustrover.core.config.cargo.CargoDependencySources
+import com.simplestarter.rustrover.core.base.cargo.CargoDependencySources
 import com.simplestarter.rustrover.core.config.icon.SimpleStarterTomlIconProvider
 import com.simplestarter.rustrover.core.config.index.ConfigStructIndexService
-import com.simplestarter.rustrover.core.facet.SimpleStarterFacetDetector
+import com.simplestarter.rustrover.core.base.facet.SimpleStarterFacetDetector
 import com.simplestarter.rustrover.core.inject.index.InjectionIndexService
 
 /**

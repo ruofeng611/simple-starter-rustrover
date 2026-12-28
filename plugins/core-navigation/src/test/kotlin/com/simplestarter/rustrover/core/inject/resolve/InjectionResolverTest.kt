@@ -1,9 +1,9 @@
 package com.simplestarter.rustrover.core.inject.resolve
 
-import com.simplestarter.rustrover.core.inject.model.ComponentRegistration
-import com.simplestarter.rustrover.core.inject.model.ConditionSpec
-import com.simplestarter.rustrover.core.inject.model.InjectionSite
-import com.simplestarter.rustrover.core.inject.model.RegistrationKind
+import com.simplestarter.rustrover.core.base.model.ComponentRegistration
+import com.simplestarter.rustrover.core.base.model.ConditionSpec
+import com.simplestarter.rustrover.core.base.model.InjectionSite
+import com.simplestarter.rustrover.core.base.model.RegistrationKind
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -188,6 +188,35 @@ class InjectionResolverTest {
     }
 
     @Test
+    fun `unknown competitor does not force missing-type default to back off`() {
+        val fallback = provider("ConnPool", "ConnPool", condition = ConditionSpec.MissingType("ConnPool"))
+        val conditional = provider("ConnPool", "conditionalPool", condition = ConditionSpec.Unknown)
+        val registrations = listOf(fallback, conditional)
+
+        val kind = InjectionResolver.kindOf(site("Arc<ConnPool>"))
+        assertEquals(
+            listOf("ConnPool", "conditionalPool"),
+            InjectionResolver.resolve(kind, registrations, emptyMap()).map { it.name },
+        )
+    }
+
+    @Test
+    fun `unknown competitor does not force missing-trait default to back off`() {
+        val fallback = component("DefaultCache", condition = ConditionSpec.MissingTrait("CacheService"))
+        val conditional = component("ConditionalCache", condition = ConditionSpec.Unknown)
+        val traitImpls = mapOf(
+            "DefaultCache" to setOf("CacheService"),
+            "ConditionalCache" to setOf("CacheService"),
+        )
+
+        val kind = InjectionResolver.kindOf(site("Arc<dyn CacheService>"))
+        assertEquals(
+            listOf("DefaultCache", "ConditionalCache"),
+            InjectionResolver.resolve(kind, listOf(fallback, conditional), traitImpls).map { it.name },
+        )
+    }
+
+    @Test
     fun `unknown condition makes same-type injection list candidates`() {
         val plain = provider("Cache", "Cache")
         val custom = provider("Cache", "customCache", condition = ConditionSpec.Unknown)
@@ -219,6 +248,30 @@ class InjectionResolverTest {
         val concreteKind = InjectionResolver.kindOf(site("Arc<GreetingServiceImpl>"))
         assertTrue(
             InjectionResolver.resolve(concreteKind, registrations, traitImpls, aspectTypes).isEmpty(),
+        )
+    }
+
+    @Test
+    fun `dyn trait detection requires a keyword boundary`() {
+        assertEquals(
+            InjectKind.Concrete("Client", null),
+            InjectionResolver.kindOf(site("Arc<dyn_mod::Client>")),
+        )
+        assertEquals(
+            InjectKind.Concrete("dynamo_client", null),
+            InjectionResolver.kindOf(site("Arc<dynamo_client>")),
+        )
+        assertEquals(
+            InjectKind.Trait("FileParser", null),
+            InjectionResolver.kindOf(site("Arc<dyn FileParser + Send + Sync>")),
+        )
+        assertEquals(
+            InjectKind.Trait("Client", null),
+            InjectionResolver.kindOf(site("Arc<dyn (dyn_mod::Client)>")),
+        )
+        assertEquals(
+            InjectKind.Unsupported,
+            InjectionResolver.kindOf(site("Vec<Arc<dyn_mod::Client>>")),
         )
     }
 }

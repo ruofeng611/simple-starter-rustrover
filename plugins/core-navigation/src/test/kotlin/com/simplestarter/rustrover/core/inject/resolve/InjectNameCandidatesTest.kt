@@ -1,9 +1,9 @@
 package com.simplestarter.rustrover.core.inject.resolve
 
-import com.simplestarter.rustrover.core.inject.model.ComponentRegistration
-import com.simplestarter.rustrover.core.inject.model.ConditionSpec
-import com.simplestarter.rustrover.core.inject.model.InjectionSite
-import com.simplestarter.rustrover.core.inject.model.RegistrationKind
+import com.simplestarter.rustrover.core.base.model.ComponentRegistration
+import com.simplestarter.rustrover.core.base.model.ConditionSpec
+import com.simplestarter.rustrover.core.base.model.InjectionSite
+import com.simplestarter.rustrover.core.base.model.RegistrationKind
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue

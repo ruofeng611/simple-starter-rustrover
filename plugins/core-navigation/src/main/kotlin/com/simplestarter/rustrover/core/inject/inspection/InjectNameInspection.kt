@@ -13,15 +13,15 @@ import com.intellij.openapi.util.TextRange
 import com.intellij.psi.PsiDocumentManager
 import com.intellij.psi.PsiElementVisitor
 import com.intellij.psi.PsiFile
+import com.simplestarter.rustrover.core.base.macro.MacroRegistry
+import com.simplestarter.rustrover.core.i18n.SimpleStarterCoreBundle
 import com.simplestarter.rustrover.core.inject.index.InjectionIndexService
-import com.simplestarter.rustrover.core.inject.model.RustInjectionModel
-import com.simplestarter.rustrover.core.inject.model.mentionsAttribute
 import com.simplestarter.rustrover.core.inject.resolve.InjectKind
 import com.simplestarter.rustrover.core.inject.resolve.InjectNameCandidates
 import com.simplestarter.rustrover.core.inject.resolve.InjectionResolver
 
 /**
- * 标记 `#[inject(name = "…")]` 中容器按名解析不到的名字，并提供改为可用名字的快速修复。
+ * 标记 `#[inject(name = "…")]` 中静态索引解析不到的名字，给出可能由动态定义提供的弱警告并提供改名快速修复。
  */
 class InjectNameInspection : LocalInspectionTool() {
 
@@ -33,14 +33,16 @@ class InjectNameInspection : LocalInspectionTool() {
         }
 
     private fun inspect(file: PsiFile, holder: ProblemsHolder) {
-        if (file.virtualFile?.extension != "rs") return
+        val virtualFile = file.virtualFile ?: return
+        if (virtualFile.extension != "rs") return
         if (DumbService.isDumb(file.project)) return
         val text = file.text
-        if (!mentionsAttribute(text, "inject")) return
-        val sites = RustInjectionModel.parse(text).sites
-        if (sites.none { it.requestedName != null && it.nameStart >= 0 }) return
+        if (!MacroRegistry.mentionsAnyAttribute(text, MacroRegistry.injectAttributes)) return
 
         val snapshot = file.project.service<InjectionIndexService>().snapshot()
+        val sites = snapshot.recordOf(virtualFile)?.injection?.sites ?: return
+        if (sites.none { it.requestedName != null && it.nameStart >= 0 }) return
+
         for (site in sites) {
             val requested = site.requestedName ?: continue
             if (site.nameStart < 0) continue
@@ -51,43 +53,56 @@ class InjectNameInspection : LocalInspectionTool() {
                 kind,
                 snapshot.registrations,
                 snapshot.traitImpls,
-                snapshot.aspectTypes,
+                snapshot.excludedConcreteTypes,
             )
             if (candidates.any { it.name == requested }) continue
 
             val leaf = file.findElementAt(site.nameStart) ?: continue
             val leafStart = leaf.textRange.startOffset
             val rangeStart = site.nameStart - leafStart
-            var rangeEnd = site.nameEnd - leafStart
-            if (rangeEnd <= rangeStart) rangeEnd = rangeStart + 1
-            if (rangeStart < 0 || rangeEnd > leaf.textLength) continue
+            val rangeEnd = site.nameEnd - leafStart
+            if (rangeStart < 0 || rangeEnd < rangeStart || rangeEnd > leaf.textLength) continue
+            val highlightEnd = if (rangeEnd <= rangeStart) {
+                (rangeStart + 1).coerceAtMost(leaf.textLength)
+            } else {
+                rangeEnd
+            }
+            if (highlightEnd <= rangeStart) continue
 
             holder.registerProblem(
                 leaf,
-                "未找到名为 \"$requested\" 的注入组件",
-                ProblemHighlightType.GENERIC_ERROR_OR_WARNING,
-                TextRange(rangeStart, rangeEnd),
-                *candidates.map { RenameInjectNameFix(it.name) }.toTypedArray(),
+                SimpleStarterCoreBundle.text("injection.inspection.unknown", requested),
+                ProblemHighlightType.WEAK_WARNING,
+                TextRange(rangeStart, highlightEnd),
+                *candidates.map { RenameInjectNameFix(it.name, rangeStart, rangeEnd) }.toTypedArray(),
             )
         }
     }
 
     @Suppress("DialogTitleCapitalization")
-    private class RenameInjectNameFix(private val name: String) : LocalQuickFix {
-        override fun getFamilyName(): String = "改为可用的组件名"
+    private class RenameInjectNameFix(
+        private val name: String,
+        private val replacementStart: Int,
+        private val replacementEnd: Int,
+    ) : LocalQuickFix {
+        override fun getFamilyName(): String = SimpleStarterCoreBundle.text("injection.rename.family")
 
-        override fun getName(): String = "改为 \"$name\""
+        override fun getName(): String = SimpleStarterCoreBundle.text("injection.rename.name", name)
 
         override fun applyFix(project: Project, descriptor: ProblemDescriptor) {
             val element = descriptor.psiElement ?: return
-            val range = descriptor.textRangeInElement ?: return
             val document = PsiDocumentManager.getInstance(project).getDocument(element.containingFile) ?: return
-            val start = element.textRange.startOffset + range.startOffset
-            val end = element.textRange.startOffset + range.endOffset
-            WriteCommandAction.runWriteCommandAction(project, "Rename Injected Component", null, {
-                document.replaceString(start, end, name)
-                PsiDocumentManager.getInstance(project).commitDocument(document)
-            }, element.containingFile)
+            val base = element.textRange.startOffset
+            WriteCommandAction.runWriteCommandAction(
+                project,
+                SimpleStarterCoreBundle.text("injection.rename.command"),
+                null,
+                {
+                    document.replaceString(base + replacementStart, base + replacementEnd, name)
+                    PsiDocumentManager.getInstance(project).commitDocument(document)
+                },
+                element.containingFile,
+            )
         }
     }
 }

@@ -12,7 +12,7 @@ import com.intellij.patterns.PlatformPatterns
 import com.intellij.util.ProcessingContext
 import com.simplestarter.rustrover.core.config.index.ApplicationTomlIndex
 import com.simplestarter.rustrover.core.config.index.ConfigStructIndexService
-import com.simplestarter.rustrover.core.config.rust.RustField
+import com.simplestarter.rustrover.core.base.model.RustField
 
 /**
  * `application*.toml` 中按当前表头补全配置结构体的字段名，选中后插入 `字段 = `。

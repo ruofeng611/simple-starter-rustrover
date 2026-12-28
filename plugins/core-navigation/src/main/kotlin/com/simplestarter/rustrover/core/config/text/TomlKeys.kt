@@ -1,5 +1,7 @@
 package com.simplestarter.rustrover.core.config.text
 
+import com.simplestarter.rustrover.core.base.parse.normalizeLineSeparators
+
 /** TOML 中被索引的条目类型。 */
 enum class TomlKeyKind { TABLE, KEY }
 
@@ -27,9 +29,12 @@ data class TomlKeyEntry(
  */
 object TomlKeys {
 
-    fun parse(rawText: String): List<TomlKeyEntry> {
+    fun parse(rawText: String): List<TomlKeyEntry> = scan(rawText).entries
+
+    internal fun scan(rawText: String): TomlScan {
         val text = normalizeLineSeparators(rawText)
         val entries = ArrayList<TomlKeyEntry>()
+        val continuationLineStarts = HashSet<Int>()
         var tablePath: List<String> = emptyList()
         val state = ScanState()
 
@@ -37,22 +42,20 @@ object TomlKeys {
         while (lineStart <= text.length) {
             var lineEnd = text.indexOf('\n', lineStart)
             if (lineEnd < 0) lineEnd = text.length
-            // Windows 换行：\r 不属于行内容
-            var contentEnd = lineEnd
-            if (contentEnd > lineStart && text[contentEnd - 1] == '\r') contentEnd--
 
             // 值跨行时，整行都属于上一个键的值，不能再按"键行"解析
             val continuation = state.multiline != null || state.bracketDepth > 0 || state.braceDepth > 0
+            if (continuation) continuationLineStarts += lineStart
 
             var pos = lineStart
-            while (pos < contentEnd && (text[pos] == ' ' || text[pos] == '\t')) pos++
+            while (pos < lineEnd && (text[pos] == ' ' || text[pos] == '\t')) pos++
 
             var valueStart = -1
             if (continuation) {
                 valueStart = lineStart
-            } else if (pos < contentEnd && text[pos] != '#') {
+            } else if (pos < lineEnd && text[pos] != '#') {
                 if (text.startsWith("[[", pos)) {
-                    val close = findHeaderEnd(text, pos + 2, contentEnd, "]]")
+                    val close = findHeaderEnd(text, pos + 2, lineEnd, "]]")
                     if (close >= 0) {
                         val path = parseDottedKey(text.substring(pos + 2, close))
                         if (path.isNotEmpty()) {
@@ -62,7 +65,7 @@ object TomlKeys {
                         valueStart = close + 2
                     }
                 } else if (text[pos] == '[') {
-                    val close = findHeaderEnd(text, pos + 1, contentEnd, "]")
+                    val close = findHeaderEnd(text, pos + 1, lineEnd, "]")
                     if (close >= 0) {
                         val path = parseDottedKey(text.substring(pos + 1, close))
                         if (path.isNotEmpty()) {
@@ -72,7 +75,7 @@ object TomlKeys {
                         valueStart = close + 1
                     }
                 } else {
-                    val equals = findEquals(text, pos, contentEnd)
+                    val equals = findEquals(text, pos, lineEnd)
                     if (equals > pos) {
                         val keyText = text.substring(pos, equals).trimEnd()
                         val segments = parseDottedKey(keyText)
@@ -86,14 +89,14 @@ object TomlKeys {
             }
 
             // 扫描值区域以维护跨行状态（字符串、数组、内联表）
-            if (valueStart in 0..contentEnd) {
-                scanValue(text, valueStart, contentEnd, state)
+            if (valueStart in 0..lineEnd) {
+                scanValue(text, valueStart, lineEnd, state)
             }
 
             if (lineEnd >= text.length) break
             lineStart = lineEnd + 1
         }
-        return entries
+        return TomlScan(entries, continuationLineStarts)
     }
 
     private class ScanState {
@@ -232,3 +235,8 @@ object TomlKeys {
     private const val TRIPLE_DOUBLE = "\"\"\""
     private const val TRIPLE_SINGLE = "'''"
 }
+
+internal data class TomlScan(
+    val entries: List<TomlKeyEntry>,
+    val continuationLineStarts: Set<Int>,
+)

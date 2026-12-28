@@ -5,9 +5,8 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.project.DumbService
 import com.intellij.psi.PsiElement
+import com.simplestarter.rustrover.core.base.macro.MacroRegistry
 import com.simplestarter.rustrover.core.inject.index.InjectionIndexService
-import com.simplestarter.rustrover.core.inject.model.RustInjectionModel
-import com.simplestarter.rustrover.core.inject.model.mentionsAttribute
 
 /**
  * 光标停在 `#[component]` / `#[provider]` / `#[configuration]` 声明名上时，
@@ -28,20 +27,16 @@ class InjectReverseGotoDeclarationHandler : GotoDeclarationHandler {
         if (DumbService.isDumb(project)) return null
 
         val text = editor.document.text
-        if (REGISTRATION_ATTRIBUTES.none { mentionsAttribute(text, it) }) return null
-        val registration = RustInjectionModel.parse(text).registrations.firstOrNull { registration ->
-            offset in registration.declarationOffset until (registration.declarationOffset + registration.typeName.length)
+        if (!MacroRegistry.mentionsAnyAttribute(text, MacroRegistry.registrationAttributes)) return null
+        val snapshot = project.service<InjectionIndexService>().snapshot()
+        val registration = snapshot.recordOf(file)?.injection?.registrations?.firstOrNull { registration ->
+            offset in registration.declarationOffset until
+                (registration.declarationOffset + registration.declarationName.length)
         } ?: return null
 
-        val occurrences = project.service<InjectionIndexService>().snapshot()
-            .injectionSitesAt(file, registration.declarationOffset, registration.typeName)
+        val occurrences = snapshot.injectionSitesAt(file, registration.declarationOffset, registration.typeName)
         if (occurrences.isEmpty()) return null
         val targets = injectionNavigationTargets(project, occurrences)
         return targets.takeIf { it.isNotEmpty() }?.toTypedArray()
-    }
-
-    private companion object {
-        // 属性名而非 `#[component` 字面量，兼容限定路径属性
-        private val REGISTRATION_ATTRIBUTES = listOf("component", "provider", "configuration")
     }
 }

@@ -91,6 +91,22 @@ class RustConfigPathAtCaretTest {
     }
 
     @Test
+    fun `on_property first argument targets a key`() {
+        val text = "let c = ComponentCondition::on_property(\"feature.enabled\");\n"
+
+        val ref = assertNotNull(refAt(text, "\"feature.enabled\""))
+        assertEquals("feature.enabled", ref.path)
+        assertFalse(ref.preferTable)
+    }
+
+    @Test
+    fun `unregistered config api names are ignored`() {
+        val text = "let v = get_config_to_struct_extra(config, \"app\");\n"
+
+        assertNull(refAt(text, "\"app\""))
+    }
+
+    @Test
     fun `string inside condition expression is still handled as a condition key`() {
         val text = "#[configuration(condition = ComponentCondition::on_property(\"feature.enabled\"), " +
             "prefix = \"database\")]\n"
@@ -114,8 +130,95 @@ class RustConfigPathAtCaretTest {
     }
 
     @Test
+    fun `value attribute positional path targets a key`() {
+        val text = "#[value(\"service.name\")]\nname: String,\n"
+
+        val ref = assertNotNull(refAt(text, "\"service.name\""))
+        assertEquals("service.name", ref.path)
+        assertFalse(ref.preferTable)
+    }
+
+    @Test
+    fun `value attribute path argument targets a key`() {
+        val text = "#[value(path = \"web.port\")]\nport: u16,\n"
+
+        val ref = assertNotNull(refAt(text, "\"web.port\""))
+        assertEquals("web.port", ref.path)
+        assertFalse(ref.preferTable)
+    }
+
+    @Test
+    fun `qualified value attribute with raw string path is recognized`() {
+        val text = "#[simple_starter_core::value(r#\"app.name\"#)]\n"
+
+        val ref = assertNotNull(refAt(text, "r#\"app.name\"#"))
+        assertEquals("app.name", ref.path)
+        assertFalse(ref.preferTable)
+    }
+
+    @Test
+    fun `value attribute non-path arguments and nested calls are ignored`() {
+        val text = "#[value(name = \"service.name\", prefix = \"service\")]\n"
+
+        assertNull(refAt(text, "\"service.name\""))
+        assertNull(refAt(text, "\"service\""))
+        assertNull(refAt("#[value(concat!(\"service\", \".name\"))]\n", "\"service\""))
+    }
+
+    @Test
     fun `unrelated strings are ignored`() {
         assertNull(refAt("println!(\"hello world\");\n", "\"hello world\""))
         assertNull(refAt("let name = \"database\";\n", "\"database\""))
+    }
+
+    @Test
+    fun `escaped quote literal before call does not break detection`() {
+        val text = "let quote = '\\'';\nlet cfg: AppConfig = get_config_to_struct(config, \"app\")?;\n"
+
+        val ref = assertNotNull(refAt(text, "\"app\""))
+        assertEquals("app", ref.path)
+        assertTrue(ref.preferTable)
+    }
+
+    @Test
+    fun `comment between callee and argument list is ignored`() {
+        val text = "let v = get_config_value_by_path /* note */ (&config, \"logger.level\");\n"
+
+        val ref = assertNotNull(refAt(text, "\"logger.level\""))
+        assertEquals("logger.level", ref.path)
+        assertFalse(ref.preferTable)
+    }
+
+    @Test
+    fun `whitespace before turbofish separator is supported`() {
+        val text = "let cfg: CronConfig = ctx.get_config_to_struct ::<CronConfig>(\"cron\")?;\n"
+
+        val ref = assertNotNull(refAt(text, "\"cron\""))
+        assertEquals("cron", ref.path)
+        assertTrue(ref.preferTable)
+    }
+
+    @Test
+    fun `generic argument comma does not shift path argument index`() {
+        val text = "let cfg: WebConfig = get_config_to_struct(make::<A, B>(), \"web\")?;\n"
+
+        val ref = assertNotNull(refAt(text, "\"web\""))
+        assertEquals("web", ref.path)
+        assertTrue(ref.preferTable)
+    }
+
+    @Test
+    fun `comparison operators before path argument do not hide top level comma`() {
+        val text = "let cfg: WebConfig = get_config_to_struct(if a < b { c } else { d }, \"web\")?;\n"
+
+        val ref = assertNotNull(refAt(text, "\"web\""))
+        assertEquals("web", ref.path)
+        assertTrue(ref.preferTable)
+    }
+
+    @Test
+    fun `comments containing config attributes or calls are ignored`() {
+        assertNull(refAt("// #[configuration(\"fake\")]\n", "\"fake\""))
+        assertNull(refAt("/* get_config_to_struct(config, \"fake\") */\n", "\"fake\""))
     }
 }
